@@ -134,8 +134,11 @@ namespace Assertive.Mocking.Runtime
       _arrangeProbe.Value = true;
       _arrangeProbeTarget.Value = null;
       // A probe is its own arrange; a stale standalone target from a previous flow must not be
-      // consumed by CurrentCapture after it.
+      // consumed by CurrentCapture after it, and neither must an earlier call when the probe
+      // doesn't reach a mock.
       _standaloneArrangeTarget.Value = null;
+      _standaloneArrangeMock.Value = null;
+      CurrentArrangeMock?.ClearCapture();
       return previous;
     }
 
@@ -177,12 +180,14 @@ namespace Assertive.Mocking.Runtime
     {
       public MockInvocation? Call;
       public (string Method, Func<object?[], bool> Match)? Match;
+      /// <summary>What the called member returns, when known.</summary>
+      public Type? ReturnType;
     }
 
     // Copy-on-write: every mutation assigns a fresh dictionary (and a fresh PendingCapture value),
     // so two contexts sharing an inherited dictionary can never overwrite each other's entry. The
     // real safety is that SetCapture always precedes the in-place mutation of its own PendingCapture
-    // (ResolveArrangeTarget / CurrentCapture null out Match only after a SetCapture in the same flow).
+    // (CurrentCapture nulls out Match only after a SetCapture in the same flow).
     private static readonly AsyncLocal<Dictionary<MockBase, PendingCapture>?> _pendingCaptures = new();
 
     private PendingCapture Pending =>
@@ -193,13 +198,13 @@ namespace Assertive.Mocking.Runtime
     /// <summary>The pending call captured for this mock in the current async context, if any.</summary>
     internal MockInvocation? CapturedCall => Pending.Call;
 
-    private void SetCapture(MockInvocation call, (string Method, Func<object?[], bool> Match)? match)
+    private void SetCapture(MockInvocation call, (string Method, Func<object?[], bool> Match)? match, Type? returnType = null)
     {
       var current = _pendingCaptures.Value;
       var next = current is null
         ? new Dictionary<MockBase, PendingCapture>()
         : new Dictionary<MockBase, PendingCapture>(current);
-      next[this] = new PendingCapture { Call = call, Match = match };
+      next[this] = new PendingCapture { Call = call, Match = match, ReturnType = returnType };
       _pendingCaptures.Value = next;
     }
 
@@ -227,7 +232,7 @@ namespace Assertive.Mocking.Runtime
 
     /// <summary>
     /// Set by <see cref="BeginGlobalCapture"/> so that the next mock call on any mock (whether it
-    /// goes through the interceptor or through <see cref="OnCall"/> directly) records itself as the
+    /// goes through the interceptor or through <c>OnCall</c> directly) records itself as the
     /// global capture result. Used by <c>Mock.Received(() =&gt; mock.Method(...))</c>.
     /// </summary>
     private static readonly AsyncLocal<bool> _globalCapturing = new();
@@ -274,6 +279,10 @@ namespace Assertive.Mocking.Runtime
     /// placeholder values, used only for messages.
     /// </summary>
     public void CaptureMatchers(string method, Func<object, bool>[] matchers, Type[] parameterTypes, object?[] displayArguments)
+      => CaptureMatchers(method, matchers, parameterTypes, displayArguments, null);
+
+    /// <inheritdoc cref="CaptureMatchers(string, Func{object, bool}[], Type[], object?[])"/>
+    public void CaptureMatchers(string method, Func<object, bool>[] matchers, Type[] parameterTypes, object?[] displayArguments, Type? returnType)
     {
       if (Mock.TakeDequeuedSinks() is { } sinks)
       {
@@ -299,7 +308,7 @@ namespace Assertive.Mocking.Runtime
         }
 
         return true;
-      }));
+      }), returnType);
 
       // Matcher-bearing calls go through the interceptor and never reach OnCall, so we must
       // record the global capture result here as well.
@@ -396,7 +405,7 @@ namespace Assertive.Mocking.Runtime
     /// Resolves the mock and arg-match function for the most recent arrange call, consuming any
     /// pending standalone target. Prefers the explicit lambda scope over the standalone async-local.
     /// </summary>
-    private static (MockBase Mock, string Method, Func<object?[], bool> Match) ResolveArrangeTarget()
+    private static (MockBase Mock, MockInvocation Call, Func<object?[], bool> Match, Type? ReturnType) ResolveArrangeTarget()
     {
       var scopeMock = CurrentArrangeMock;
       var mock = scopeMock ?? _standaloneArrangeTarget.Value ?? _standaloneArrangeMock.Value
@@ -411,12 +420,14 @@ namespace Assertive.Mocking.Runtime
       }
 
       var pending = mock.Pending;
+      // A call is arranged once. If the next verb follows something that doesn't call the mock
+      // (e.g. an extension member), it must not be attached to this call again.
+      mock.ClearCapture();
 
       if (pending.Match is { } spec)
       {
-        pending.Match = null;
         // Matcher-bearing calls go through the interceptor (not OnCall), so nothing is in _calls.
-        return (mock, spec.Method, spec.Match);
+        return (mock, pending.Call!, spec.Match, pending.ReturnType);
       }
 
       if (pending.Call is { } captured)
@@ -426,7 +437,7 @@ namespace Assertive.Mocking.Runtime
         // calls don't appear in verification.
         if (isStandalone)
           mock.RemoveLastCall(captured.Method, args);
-        return (mock, captured.Method, a => ArgumentsEqual(args, a));
+        return (mock, captured, a => ArgumentsEqual(args, a), pending.ReturnType);
       }
 
       throw new InvalidOperationException("Assertive.Mocking: an arrange verb has no preceding mock call to attach to.");
@@ -439,8 +450,8 @@ namespace Assertive.Mocking.Runtime
     /// </summary>
     public static void AttachConditionalBehaviorToLastArrangedCall(Func<object?[], object?> behavior, Func<bool> condition)
     {
-      var (mock, method, argMatch) = ResolveArrangeTarget();
-      mock.AddSetup(method, args => argMatch(args) && condition(), behavior);
+      var (mock, call, argMatch, _) = ResolveArrangeTarget();
+      mock.AddSetup(call.Method, args => argMatch(args) && condition(), behavior);
     }
 
     /// <summary>
@@ -450,9 +461,70 @@ namespace Assertive.Mocking.Runtime
     /// </summary>
     public static void AttachBehaviorToLastArrangedCall(Func<object?[], object?> behavior)
     {
-      var (mock, method, argMatch) = ResolveArrangeTarget();
-      mock.AddSetup(method, argMatch, behavior);
+      var (mock, call, argMatch, _) = ResolveArrangeTarget();
+      mock.AddSetup(call.Method, argMatch, behavior);
     }
+
+    /// <summary>
+    /// Like <see cref="AttachBehaviorToLastArrangedCall"/>, for a behavior that yields a
+    /// <paramref name="resultType"/>. The arranged expression doesn't have to be the mock member
+    /// itself: for an extension member (<c>mock.IsEmpty.Returns(true)</c>) the last call is the one
+    /// its body made (<c>mock.Count</c>), which may not be able to return the result.
+    /// </summary>
+    internal static void AttachResultToLastArrangedCall(Func<object?[], object?> behavior, Type resultType, Func<bool>? condition = null)
+    {
+      var (mock, call, argMatch, returnType) = ResolveArrangeTarget();
+
+      mock.AddSetup(
+        call.Method,
+        condition is null ? argMatch : args => argMatch(args) && condition(),
+        CheckResult(behavior, resultType, call, returnType));
+    }
+
+    private static Func<object?[], object?> CheckResult(Func<object?[], object?> behavior, Type resultType, MockInvocation call, Type? returnType)
+    {
+      if (returnType is null)
+      {
+        return behavior;
+      }
+
+      returnType = Nullable.GetUnderlyingType(returnType) ?? returnType;
+      resultType = Nullable.GetUnderlyingType(resultType) ?? resultType;
+
+      if (returnType.IsAssignableFrom(resultType))
+      {
+        return behavior;
+      }
+
+      // The result may be declared as a base type or an unrelated interface of what it really is.
+      var dependsOnValue = resultType.IsAssignableFrom(returnType)
+        || (resultType.IsInterface && !returnType.IsSealed)
+        || (returnType.IsInterface && !resultType.IsSealed);
+
+      if (!dependsOnValue || returnType == typeof(void))
+      {
+        throw CannotReturn(resultType, call, returnType);
+      }
+
+      return args =>
+      {
+        var result = behavior(args);
+        var value = result is OutResult withOuts ? withOuts.ReturnValue : result;
+
+        return value is null || returnType.IsInstanceOfType(value)
+          ? result
+          : throw CannotReturn(value.GetType(), call, returnType);
+      };
+    }
+
+    private static InvalidOperationException CannotReturn(Type resultType, MockInvocation call, Type returnType) =>
+      new InvalidOperationException(
+        $"Assertive.Mocking: a result of type {NameOf(resultType)} was arranged for {call.Format()}, which returns {NameOf(returnType)}. " +
+        "To arrange an extension member, arrange the mock member that it calls instead.");
+
+    private static string NameOf(Type type) => type.IsGenericType
+      ? $"{type.Name.Split('`')[0]}<{string.Join(", ", type.GetGenericArguments().Select(NameOf))}>"
+      : type.Name;
 
     /// <summary>The mock arranging in this async context, its captured call, and its argument matcher — used by <c>When(...)</c>.</summary>
     internal static (MockBase Mock, MockInvocation Call, Func<object?[], bool> Match) CurrentCapture()
@@ -579,12 +651,17 @@ namespace Assertive.Mocking.Runtime
       return true;
     }
 
+    /// <summary>Called by mocks that were generated before a member's return type was passed along.</summary>
+    public bool OnCall(string method, object?[] arguments, out object? configuredReturn, out bool matched)
+      => OnCall(method, arguments, null, out configuredReturn, out matched);
+
     /// <summary>
     /// Called at the top of every generated member. In capture mode it records the expected
     /// call and signals the generated member to return immediately; otherwise it records the
     /// real call and yields the configured return value (if a matching setup exists).
+    /// <paramref name="returnType"/> is what the member returns, to check an arranged result against.
     /// </summary>
-    public bool OnCall(string method, object?[] arguments, out object? configuredReturn, out bool matched)
+    public bool OnCall(string method, object?[] arguments, Type? returnType, out object? configuredReturn, out bool matched)
     {
       // NOTE: do NOT clear pending matchers here. OnCall also runs for plain calls nested inside the
       // arguments of an outer intercepted arrangement, e.g.
@@ -597,7 +674,7 @@ namespace Assertive.Mocking.Runtime
       if (Capturing)
       {
         var captured = new MockInvocation(method, arguments);
-        SetCapture(captured, null);   // an exact (non-matcher) capture
+        SetCapture(captured, null, returnType);   // an exact (non-matcher) capture
         _sequenceCapture.Value?.Add(captured);
         configuredReturn = null;
         matched = false;
@@ -612,7 +689,7 @@ namespace Assertive.Mocking.Runtime
             "Assertive.Mocking: Received() / DidNotReceive() lambdas must invoke a single mock method.");
         }
 
-        SetCapture(new MockInvocation(method, arguments), null);
+        SetCapture(new MockInvocation(method, arguments), null, returnType);
         _globalCapturingResult.Value = this;
         configuredReturn = null;
         matched = false;
@@ -620,7 +697,7 @@ namespace Assertive.Mocking.Runtime
       }
 
       // Standalone arrange: record this call so a subsequent Returns/Throws/Does can attach to it.
-      SetCapture(new MockInvocation(method, arguments), null);
+      SetCapture(new MockInvocation(method, arguments), null, returnType);
       _standaloneArrangeMock.Value = this;
 
       lock (_lock)
