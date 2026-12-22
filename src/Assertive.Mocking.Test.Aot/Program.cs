@@ -40,6 +40,7 @@ namespace Assertive.Mocking.Test.Aot
       Check(nameof(Matchers_and_method_group_arrange), Matchers_and_method_group_arrange);
       Check(nameof(Times_and_capture_verification), Times_and_capture_verification);
       Check(nameof(Optional_and_params_matchers), Optional_and_params_matchers);
+      Check(nameof(Generic_methods), Generic_methods);
 
       Console.WriteLine();
       Console.WriteLine(_failed == 0 ? "All checks passed." : $"{_failed} check(s) FAILED.");
@@ -244,6 +245,34 @@ namespace Assertive.Mocking.Test.Aot
       Expect(paramsService.Sum(1, 3) == 0, "non-matching params element should fall through");
     }
 
+    // ── Check 14: generic methods, with reference and value type arguments ───
+
+    private static void Generic_methods()
+    {
+      var store = A<IGenericStore>();
+      store.Get<string>(Any<int>(id => id > 1)).Returns("text");
+      store.Get<int>(1).Returns(5);
+      store.GetAsync<long>(1).Returns(6L);
+      Any<int, Guid>(store.Get<Guid>).Returns(new Guid(1, 2, 3, new byte[8]));
+
+      Expect(store.Get<string>(2) == "text", "matcher should apply to a reference type argument");
+      Expect(store.Get<string>(1) is null, "non-matching argument should fall through");
+      Expect(store.Get<int>(1) == 5, "value type argument should be arranged");
+      Expect(store.Get<long>(1) == 0, "another type argument should not be arranged");
+      Expect(store.GetAsync<long>(1).Result == 6, "Task of a value type argument should be arranged");
+      Expect(store.Get<Guid>(9) != Guid.Empty, "method group should be arranged");
+
+      store.Save(3);
+      store.Save("a");
+      Received(() => store.Save(3), Times.Once);
+      Received(() => store.Save(Any<string>()), Times.Once);
+      DidNotReceive(() => store.Save(3L));
+
+      var spy = Wrap<IGenericStore>(new RealGenericStore());
+      spy.Get<int>(1).Returns(5);
+      Expect(spy.Get<int>(1) == 5 && spy.Get<int>(2) == 0, "spy should be arranged");
+    }
+
     // ── Harness ─────────────────────────────────────────────────────────────
 
     private static void Check(string name, Action check)
@@ -296,6 +325,20 @@ namespace Assertive.Mocking.Test.Aot
   public interface IParamsService
   {
     int Sum(params int[] values);
+  }
+
+  public interface IGenericStore
+  {
+    T? Get<T>(int id);
+    Task<T?> GetAsync<T>(int id);
+    void Save<T>(T item) where T : notnull;
+  }
+
+  public sealed class RealGenericStore : IGenericStore
+  {
+    public T? Get<T>(int id) => default;
+    public Task<T?> GetAsync<T>(int id) => Task.FromResult(default(T));
+    public void Save<T>(T item) where T : notnull { }
   }
 
   public interface IGreeter

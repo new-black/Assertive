@@ -13,7 +13,7 @@ using static Assertive.Mocking.Mock;
 
 public interface IGenericEcho
 {
-  T Echo<T>(int value);
+  T Echo<T>(int value, ReadOnlySpan<char> text);
   string Greet(string name);
 }
 
@@ -117,14 +117,14 @@ public class MatcherQueueLeakRegressionTests : MockingTestBase
   }
 
   [Fact]
-  public void Matcher_on_a_non_interceptable_generic_call_does_not_leak()
+  public void Matcher_on_an_unsupported_generic_call_does_not_leak()
   {
     var mock = A<IGenericEcho>();
 
     Setup(mock, m =>
     {
-      // Generic methods are not intercepted; the stub must drop the queued predicate.
-      Throws<NotSupportedException>(() => m.Echo<int>(Any<int>(x => x == 1)));
+      // Methods with a ref struct are not intercepted; the stub must drop the queued predicate.
+      Throws<NotSupportedException>(() => m.Echo<int>(Any<int>(x => x == 1), default));
       m.Greet(Any<string>(s => s == "y")).Returns("ok");
     });
 

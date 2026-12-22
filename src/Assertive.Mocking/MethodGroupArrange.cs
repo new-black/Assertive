@@ -35,7 +35,8 @@ namespace Assertive.Mocking
       }
 
       var parameterTypes = method.Method.GetParameters().Select(p => p.ParameterType).ToArray();
-      return new MethodArrange(mock.Core, method.Method.Name, parameterTypes);
+      var typeArguments = method.Method.IsGenericMethod ? method.Method.GetGenericArguments() : Type.EmptyTypes;
+      return new MethodArrange(mock.Core, new MemberKey(method.Method.Name, typeArguments), parameterTypes);
     }
 
     // A representative set of arities. A real implementation would cover Func/Action up to 16
@@ -97,23 +98,23 @@ namespace Assertive.Mocking
   }
 
   /// <summary>
-  /// Shared state for <c>Any(mock.Method)</c> arrangements: the mock, method name, and declared
+  /// Shared state for <c>Any(mock.Method)</c> arrangements: the mock, the method, and its declared
   /// parameter types (used to keep arrangements on overloaded methods from cross-matching).
   /// </summary>
   internal readonly struct MethodArrange
   {
     private readonly MockBase _mock;
-    private readonly string _method;
+    private readonly MemberKey _member;
     private readonly Type[] _parameterTypes;
 
-    internal MethodArrange(MockBase mock, string method, Type[] parameterTypes)
+    internal MethodArrange(MockBase mock, MemberKey member, Type[] parameterTypes)
     {
       _mock = mock;
-      _method = method;
+      _member = member;
       _parameterTypes = parameterTypes;
     }
 
-    internal void Any(Func<object?[], object?> behavior) => _mock.AddSetup(_method, _ => true, behavior, _parameterTypes);
+    internal void Any(Func<object?[], object?> behavior) => _mock.AddSetup(_member, _ => true, behavior, _parameterTypes);
     internal void Attach(Func<object?[], object?> behavior) => Any(behavior);
   }
 

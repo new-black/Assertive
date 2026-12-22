@@ -179,13 +179,16 @@ class MockBase
   static void AttachConditionalBehaviorToLastArrangedCall(Func<object[], object> behavior, Func<bool> condition)
   void CaptureMatchers(string method, Func<object, bool>[] matchers, Type[] parameterTypes, object[] displayArguments)
   void CaptureMatchers(string method, Func<object, bool>[] matchers, Type[] parameterTypes, object[] displayArguments, Type returnType)
+  void CaptureMatchers(string method, Func<object, bool>[] matchers, Type[] parameterTypes, object[] displayArguments, Type returnType, Type[] typeArguments)
   List<MockInvocation> CaptureSequence(Action execute)
   void ClearCalls()
   Delegate GetEventHandler(string eventName)
   object GetOrCreateAutoMock(string method, object[] arguments, Func<object> factory)
+  object GetOrCreateAutoMock(string method, Type[] typeArguments, object[] arguments, Func<object> factory)
   bool HasMatchingSetup(MockInvocation call)
   bool OnCall(string method, object[] arguments, ref object configuredReturn, ref bool matched)
   bool OnCall(string method, object[] arguments, Type returnType, ref object configuredReturn, ref bool matched)
+  bool OnCall(string method, Type[] typeArguments, object[] arguments, Type returnType, ref object configuredReturn, ref bool matched)
   void RemoveEventHandler(string eventName, Delegate handler)
   void Reset()
   bool TryCaptureEvent(string eventName)
@@ -203,6 +206,7 @@ sealed class MockInvocation
   .ctor(string Method, object[] Arguments)
   object[] Arguments { get; set; }
   string Method { get; set; }
+  Type[] TypeArguments { get; }
   MockInvocation <Clone>$()
   void Deconstruct(ref string Method, ref object[] Arguments)
   bool Equals(object obj)

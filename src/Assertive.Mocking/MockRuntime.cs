@@ -123,7 +123,7 @@ namespace Assertive.Mocking
       var pos = 0;
       foreach (var exp in expected)
       {
-        while (pos < actual.Count && !(actual[pos].Method == exp.Method && core.ArgumentsMatchEqual(exp.Arguments, actual[pos].Arguments)))
+        while (pos < actual.Count && !MockBase.IsSameCall(exp, actual[pos]))
           pos++;
 
         if (pos >= actual.Count)

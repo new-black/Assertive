@@ -36,8 +36,7 @@ public partial class LanguageDiagnosticsTests
 
   [Theory]
   [InlineData("m.GetTwice(Any<int>()).Returns(5);", "it is an extension method")]
-  [InlineData("m?.Convert<int>(Any<int>()).Returns(5);", "it is a generic method")]
-  [InlineData("m.Read(default).Returns(5);", "it has a ref struct")]
+  [InlineData("m?.Read(default).Returns(5);", "it has a ref struct")]
   public void Arrangement_that_cannot_work_is_a_warning(string statement, string reason)
   {
     var diagnostics = Diagnose(statement);
