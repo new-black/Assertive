@@ -32,7 +32,7 @@ dotnet add package Assertive.Mocking
 Or add to your project file:
 
 ```xml
-<PackageReference Include="Assertive.Mocking" Version="0.4.0" />
+<PackageReference Include="Assertive.Mocking" Version="0.5.0" />
 ```
 
 The package ships a `buildTransitive` props file that automatically enables the `InterceptorsNamespaces` and `InterceptorsPreviewNamespaces` compiler features — no manual project configuration is needed.
