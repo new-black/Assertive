@@ -273,6 +273,32 @@ namespace Assertive.Generators
     {
       var localsBefore = call.CapturedLocals.Count;
 
+      var compiledSubject = compiler.CompilePatternSubject(subject, bindings);
+      if (compiledSubject == null) return null;
+
+      var part = BuildSimplePatternLeaf(ctx.SemanticModel.Compilation, compiledSubject, subject.ToString(),
+        ctx.SemanticModel.GetTypeInfo(subject, ct).Type, pattern, compiler, bindings);
+
+      part?.Locals.AddRange(call.CapturedLocals.Skip(localsBefore));
+
+      return part;
+    }
+
+    /// <summary>
+    /// Builds the leaf for a relational, constant or null sub-pattern, optionally negated.
+    /// The condition re-evaluates the pattern itself rather than an equivalent operator:
+    /// patterns also apply to operands that have no such operator (object, unions).
+    /// Null for any other pattern.
+    /// </summary>
+    private static SplitPart? BuildSimplePatternLeaf(
+      Compilation compilation,
+      string leftSource,
+      string leftDisplay,
+      ITypeSymbol? leftType, // not the pattern's input type, which earlier `and` arms narrow
+      PatternSyntax pattern,
+      OperandCompiler compiler,
+      IReadOnlyDictionary<string, CallSiteAnalyzer.LambdaBinding>? bindings)
+    {
       var negated = false;
       while (pattern is UnaryPatternSyntax { RawKind: (int)SyntaxKind.NotPattern } notPat)
       {
@@ -280,87 +306,101 @@ namespace Assertive.Generators
         pattern = notPat.Pattern;
       }
 
-      var compiledSubject = compiler.Compile(subject, bindings);
-      if (compiledSubject == null) return null;
-
-      var subjectDisplay = subject.ToString();
-      SplitPart? part = null;
+      var not = negated ? "not " : "";
+      var leftValue = UnionTypes.CaseValue(leftSource, leftType, compilation);
 
       switch (pattern)
       {
-        case RelationalPatternSyntax relational when !negated:
-        {
-          var (compLabel, opStr) = GetRelationalParts(relational.OperatorToken.Kind());
-          var compiledRhs = compiler.Compile(relational.Expression, bindings);
-          if (compiledRhs == null) return null;
-          part = new SplitPart
-          {
-            LeafSource = $"{subjectDisplay} is {opStr} {relational.Expression}",
-            ConditionSource = $"{compiledSubject} {opStr} {compiledRhs}",
-            SubCall = new InterceptedCall
-            {
-              Kind = InterceptionKind.Comparison,
-              ComparisonLabel = compLabel,
-              LeftSource = compiledSubject,
-              LeftDisplay = subjectDisplay,
-              RightSource = compiledRhs,
-              RightDisplay = relational.Expression.ToString(),
-              RightIsConstant = relational.Expression is LiteralExpressionSyntax,
-            }
-          };
-          break;
-        }
-
         case ConstantPatternSyntax nullConst when CallSiteAnalyzer.IsNullOrDefaultLiteral(nullConst.Expression):
-        {
-          var leftType = ctx.SemanticModel.GetTypeInfo(subject, ct).Type;
-          if (leftType is not { IsReferenceType: true } && !CallSiteAnalyzer.IsNullableValueType(leftType)) return null;
-          part = new SplitPart
+          return new SplitPart
           {
-            LeafSource = $"{subjectDisplay} is {(negated ? "not " : "")}null",
-            ConditionSource = $"{compiledSubject} {(negated ? "!=" : "==")} null",
+            LeafSource = $"{leftDisplay} is {not}null",
+            ConditionSource = $"{leftSource} is {not}null",
             SubCall = new InterceptedCall
             {
               Kind = InterceptionKind.Null,
               Negated = !negated,
-              LeftSource = compiledSubject,
-              LeftDisplay = subjectDisplay,
+              LeftSource = leftValue,
+              LeftDisplay = leftDisplay,
             }
           };
-          break;
-        }
 
-        case ConstantPatternSyntax otherConst when !CallSiteAnalyzer.IsNullOrDefaultLiteral(CallSiteAnalyzer.StripParens(subject)):
+        case ConstantPatternSyntax otherConst:
         {
-          var compiledConst = compiler.Compile(otherConst.Expression, bindings);
+          var compiledConst = compiler.CompilePatternConstant(otherConst.Expression, bindings);
           if (compiledConst == null) return null;
-          var condExpr = negated
-            ? $"!({compiledSubject} == {compiledConst})"
-            : $"{compiledSubject} == {compiledConst}";
-          part = new SplitPart
+          return new SplitPart
           {
-            LeafSource = $"{subjectDisplay} is {(negated ? "not " : "")}{otherConst.Expression}",
-            ConditionSource = condExpr,
+            LeafSource = $"{leftDisplay} is {not}{otherConst.Expression}",
+            ConditionSource = $"{leftSource} is {not}{compiledConst}",
             SubCall = new InterceptedCall
             {
               Kind = InterceptionKind.Equality,
               Negated = negated,
-              LeftSource = compiledSubject,
-              LeftDisplay = subjectDisplay,
+              LeftSource = leftValue,
+              LeftDisplay = leftDisplay,
               RightSource = compiledConst,
               RightDisplay = otherConst.Expression.ToString(),
               RightIsConstant = otherConst.Expression is LiteralExpressionSyntax,
             }
           };
-          break;
         }
+
+        case RelationalPatternSyntax relational when !negated:
+        {
+          var (compLabel, opStr) = GetRelationalParts(relational.OperatorToken.Kind());
+          var compiledRhs = compiler.CompilePatternConstant(relational.Expression, bindings);
+          if (compiledRhs == null) return null;
+          return new SplitPart
+          {
+            LeafSource = $"{leftDisplay} is {opStr} {relational.Expression}",
+            ConditionSource = $"{leftSource} is {opStr} {compiledRhs}",
+            SubCall = new InterceptedCall
+            {
+              Kind = InterceptionKind.Comparison,
+              ComparisonLabel = compLabel,
+              LeftSource = leftValue,
+              LeftDisplay = leftDisplay,
+              RightSource = compiledRhs,
+              RightDisplay = relational.Expression.ToString(),
+              RightIsConstant = relational.Expression is LiteralExpressionSyntax,
+            }
+          };
+        }
+
+        default:
+          return null;
       }
-
-      if (part != null)
-        part.Locals.AddRange(call.CapturedLocals.Skip(localsBefore));
-
-      return part;
     }
+
+    /// <summary>
+    /// A leaf checking that a value whose members are about to be read isn't null. Null when
+    /// its type can't be.
+    /// </summary>
+    private static SplitPart? BuildNotNullLeaf(string leftSource, string leftDisplay, ITypeSymbol? type)
+    {
+      if (type is { IsValueType: true } && !CallSiteAnalyzer.IsNullableValueType(type)) return null;
+
+      return new SplitPart
+      {
+        LeafSource = $"{leftDisplay} is not null",
+        ConditionSource = $"{leftSource} is not null",
+        SubCall = new InterceptedCall
+        {
+          Kind = InterceptionKind.Null,
+          Negated = false, // Negated=false → NullFailure(expectedNull:false) → "expected non-null"
+          LeftSource = leftSource,
+          LeftDisplay = leftDisplay,
+        }
+      };
+    }
+
+    /// <summary>The receiver to read members from: patterns look through Nullable&lt;T&gt;.</summary>
+    private static string MemberReceiver(string source, ITypeSymbol? type)
+      => CallSiteAnalyzer.IsNullableValueType(type) ? $"{source}.GetValueOrDefault()" : source;
+
+    private static SplitPart AndAlso(SplitPart? left, SplitPart right)
+      => left == null ? right : new SplitPart { Kind = "AndAlso", Left = left, Right = right };
 
     /// <summary>
     /// Builds a SplitPart sub-tree for a typed property pattern (obj is User { Name: "Bob" }).
@@ -376,9 +416,12 @@ namespace Assertive.Generators
       Dictionary<string, CallSiteAnalyzer.LambdaBinding>? patternBindings)
     {
       var localsBefore = call.CapturedLocals.Count;
-      var compiledSubject = compiler.Compile(subject, patternBindings);
+      // A type check works on an object-typed subject; reading members needs the static type.
+      var compiledSubject = compiler.CompilePatternSubject(subject, patternBindings)
+                            ?? (recursive.Type != null ? compiler.Compile(subject, patternBindings) : null);
       if (compiledSubject == null) return null;
 
+      var subjectType = ctx.SemanticModel.GetTypeInfo(subject, ct).Type;
       var subjectLocalsEnd = call.CapturedLocals.Count;
       var subjectDisplay = subject.ToString();
       SplitPart? result = null;
@@ -410,7 +453,7 @@ namespace Assertive.Generators
           {
             Kind = InterceptionKind.Is,
             TypeAccessor = typeAccessor,
-            LeftSource = compiledSubject,
+            LeftSource = UnionTypes.CaseValue(compiledSubject, subjectType, ctx.SemanticModel.Compilation),
             LeftDisplay = subjectDisplay,
           }
         };
@@ -423,8 +466,12 @@ namespace Assertive.Generators
       else
       {
         // No type specifier: use the subject directly as the receiver.
-        receiver = compiledSubject;
+        receiver = MemberReceiver(compiledSubject, subjectType);
+        result = BuildNotNullLeaf(compiledSubject, subjectDisplay, subjectType);
+        result?.Locals.AddRange(call.CapturedLocals.Skip(localsBefore));
       }
+
+      var isFirst = recursive.Type == null;
 
       if (recursive.PropertyPatternClause == null) return result;
 
@@ -437,18 +484,17 @@ namespace Assertive.Generators
 
         var propLocalsBefore = call.CapturedLocals.Count;
         var propLeaf = BuildPropertyLeaf(
-          propSource, $"{subjectDisplay}.{propName}",
+          ctx.SemanticModel.Compilation, propSource, $"{subjectDisplay}.{propName}",
           subpat.Pattern, compiler, patternBindings);
         if (propLeaf == null) return null;
 
         // First leaf in the no-type path carries the subject locals (e.g. person: ...).
-        if (result == null)
+        if (isFirst)
           propLeaf.Locals.AddRange(call.CapturedLocals.GetRange(localsBefore, subjectLocalsEnd - localsBefore));
         propLeaf.Locals.AddRange(call.CapturedLocals.Skip(propLocalsBefore));
 
-        result = result == null
-          ? propLeaf
-          : new SplitPart { Kind = "AndAlso", Left = result, Right = propLeaf };
+        isFirst = false;
+        result = AndAlso(result, propLeaf);
       }
 
       return result;
@@ -460,117 +506,40 @@ namespace Assertive.Generators
     /// leftDisplay is the user-facing form (e.g. "obj.Name").
     /// </summary>
     private static SplitPart? BuildPropertyLeaf(
+      Compilation compilation,
       string leftSource,
       string leftDisplay,
       PatternSyntax pattern,
       OperandCompiler compiler,
       IReadOnlyDictionary<string, CallSiteAnalyzer.LambdaBinding>? bindings)
     {
-      var negated = false;
-      while (pattern is UnaryPatternSyntax { RawKind: (int)SyntaxKind.NotPattern } notPat)
+      // Nested property pattern: { Prop: { SubProp: value } }
+      // Emit a non-null guard for the intermediate receiver, then one leaf per sub-property.
+      // Recurses so arbitrarily deep nesting works. No type specifier: handled by the
+      // type-check leaf in the enclosing BuildPropertyPatternSubTree call.
+      if (pattern is RecursivePatternSyntax { Type: null, PositionalPatternClause: null, PropertyPatternClause: { } nestedClause })
       {
-        negated = !negated;
-        pattern = notPat.Pattern;
+        var type = compiler.PatternInputType(pattern);
+        var receiver = MemberReceiver(leftSource, type);
+        var chain = BuildNotNullLeaf(leftSource, leftDisplay, type);
+
+        foreach (var subpat in nestedClause.Subpatterns)
+        {
+          if (subpat.NameColon == null) return null;
+          var propName = subpat.NameColon.Name.Identifier.ValueText;
+          if (compiler.CompilePatternMember(receiver, subpat.NameColon.Name) is not { } subSource) return null;
+
+          var subLeaf = BuildPropertyLeaf(
+            compilation, subSource, $"{leftDisplay}.{propName}",
+            subpat.Pattern, compiler, bindings);
+          if (subLeaf == null) return null;
+          chain = AndAlso(chain, subLeaf);
+        }
+
+        return chain;
       }
 
-      switch (pattern)
-      {
-        case ConstantPatternSyntax nullConst when CallSiteAnalyzer.IsNullOrDefaultLiteral(nullConst.Expression):
-          return new SplitPart
-          {
-            LeafSource = $"{leftDisplay} is {(negated ? "not " : "")}null",
-            ConditionSource = $"{leftSource} {(negated ? "!=" : "==")} null",
-            SubCall = new InterceptedCall
-            {
-              Kind = InterceptionKind.Null,
-              Negated = !negated,
-              LeftSource = leftSource,
-              LeftDisplay = leftDisplay,
-            }
-          };
-
-        case ConstantPatternSyntax otherConst:
-        {
-          var compiledConst = compiler.Compile(otherConst.Expression, bindings);
-          if (compiledConst == null) return null;
-          var condExpr = negated ? $"!({leftSource} == {compiledConst})" : $"{leftSource} == {compiledConst}";
-          return new SplitPart
-          {
-            LeafSource = $"{leftDisplay} is {(negated ? "not " : "")}{otherConst.Expression}",
-            ConditionSource = condExpr,
-            SubCall = new InterceptedCall
-            {
-              Kind = InterceptionKind.Equality,
-              Negated = negated,
-              LeftSource = leftSource,
-              LeftDisplay = leftDisplay,
-              RightSource = compiledConst,
-              RightDisplay = otherConst.Expression.ToString(),
-              RightIsConstant = otherConst.Expression is LiteralExpressionSyntax,
-            }
-          };
-        }
-
-        case RelationalPatternSyntax relational when !negated:
-        {
-          var (compLabel, opStr) = GetRelationalParts(relational.OperatorToken.Kind());
-          var compiledRhs = compiler.Compile(relational.Expression, bindings);
-          if (compiledRhs == null) return null;
-          return new SplitPart
-          {
-            LeafSource = $"{leftDisplay} is {opStr} {relational.Expression}",
-            ConditionSource = $"{leftSource} {opStr} {compiledRhs}",
-            SubCall = new InterceptedCall
-            {
-              Kind = InterceptionKind.Comparison,
-              ComparisonLabel = compLabel,
-              LeftSource = leftSource,
-              LeftDisplay = leftDisplay,
-              RightSource = compiledRhs,
-              RightDisplay = relational.Expression.ToString(),
-              RightIsConstant = relational.Expression is LiteralExpressionSyntax,
-            }
-          };
-        }
-
-        // Nested property pattern: { Prop: { SubProp: value } }
-        // Emit a non-null guard for the intermediate receiver, then one leaf per sub-property.
-        // Recurses so arbitrarily deep nesting works. No type specifier: handled by the
-        // type-check leaf in the enclosing BuildPropertyPatternSubTree call.
-        case RecursivePatternSyntax { Type: null, PropertyPatternClause: { } nestedClause } when !negated:
-        {
-          SplitPart chain = new SplitPart
-          {
-            LeafSource = $"{leftDisplay} is not null",
-            ConditionSource = $"{leftSource} != null",
-            SubCall = new InterceptedCall
-            {
-              Kind = InterceptionKind.Null,
-              Negated = false, // Negated=false → NullFailure(expectedNull:false) → "expected non-null"
-              LeftSource = leftSource,
-              LeftDisplay = leftDisplay,
-            }
-          };
-
-          foreach (var subpat in nestedClause.Subpatterns)
-          {
-            if (subpat.NameColon == null) return null;
-            var propName = subpat.NameColon.Name.Identifier.ValueText;
-            if (compiler.CompilePatternMember(leftSource, subpat.NameColon.Name) is not { } subSource) return null;
-
-            var subLeaf = BuildPropertyLeaf(
-              subSource, $"{leftDisplay}.{propName}",
-              subpat.Pattern, compiler, bindings);
-            if (subLeaf == null) return null;
-            chain = new SplitPart { Kind = "AndAlso", Left = chain, Right = subLeaf };
-          }
-
-          return chain;
-        }
-
-        default:
-          return null;
-      }
+      return BuildSimplePatternLeaf(compilation, leftSource, leftDisplay, compiler.PatternInputType(pattern), pattern, compiler, bindings);
     }
 
     /// <summary>
@@ -589,7 +558,7 @@ namespace Assertive.Generators
     {
       var localsBefore = call.CapturedLocals.Count;
 
-      var compiledSubject = compiler.Compile(subject, patternBindings);
+      var compiledSubject = compiler.CompilePatternSubject(subject, patternBindings);
       if (compiledSubject == null) return null;
 
       var subjectLocalsEnd = call.CapturedLocals.Count;
@@ -648,6 +617,12 @@ namespace Assertive.Generators
           }
         };
       result.Locals.AddRange(call.CapturedLocals.Skip(localsBefore));
+
+      if (BuildNotNullLeaf(compiledSubject, subjectDisplay, subjectType) is { } notNullLeaf)
+      {
+        notNullLeaf.Locals.AddRange(result.Locals);
+        result = AndAlso(notNullLeaf, result);
+      }
 
       // Var/declaration captures: register in patternBindings and emit a capture leaf that
       // uses `arr[i] is var __pvtmpN_name` (always matches) to assign the element to a
@@ -711,7 +686,7 @@ namespace Assertive.Generators
         var elementDisplay = $"{subjectDisplay}[{displayIndex}]";
 
         var elemLocalsBefore = call.CapturedLocals.Count;
-        var elemLeaf = BuildPropertyLeaf(elementSource, elementDisplay, pat, compiler, patternBindings);
+        var elemLeaf = BuildPropertyLeaf(ctx.SemanticModel.Compilation, elementSource, elementDisplay, pat, compiler, patternBindings);
         if (elemLeaf == null) return null;
 
         elemLeaf.Locals.AddRange(call.CapturedLocals.GetRange(localsBefore, subjectLocalsEnd - localsBefore));

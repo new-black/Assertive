@@ -242,7 +242,7 @@ namespace Assertive.Generators
           innerBindings[parameters[0].Identifier.ValueText] = itemBinding;
 
           if (parameters.Count > 1
-              && _model.GetDeclaredSymbol(parameters[1], _ct) is { Type.SpecialType: SpecialType.System_Int32 })
+              && _model.GetDeclaredSymbol(parameters[1], _ct) is { RefKind: RefKind.None, Type.SpecialType: SpecialType.System_Int32 })
           {
             innerBindings[parameters[1].Identifier.ValueText] = new LambdaBinding("__j", "__j");
           }
@@ -272,7 +272,8 @@ namespace Assertive.Generators
 
       private LambdaBinding? BindParameter(ParameterSyntax parameter, string boundName)
       {
-        if (_model.GetDeclaredSymbol(parameter, _ct) is not { } symbol)
+        // By-ref parameters (`(s, out r) => ...`) have no iterated value to stand in for them.
+        if (_model.GetDeclaredSymbol(parameter, _ct) is not { RefKind: RefKind.None } symbol)
         {
           return null;
         }

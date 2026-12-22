@@ -64,26 +64,26 @@ namespace Assertive.Generators
           var (compLabel, opStr) = SplitTreeBuilder.GetRelationalParts(relational.OperatorToken.Kind());
           ctx.Call.Kind = InterceptionKind.Comparison;
           ctx.Call.ComparisonLabel = compLabel;
-          return CallSiteAnalyzer.SetLeft(ctx.Call, ctx.Compiler, isPattern.Expression, ctx.Bindings, ctx.Display)
+          return CallSiteAnalyzer.SetPatternLeft(ctx, isPattern.Expression)
                  && CallSiteAnalyzer.SetRight(ctx.Call, ctx.Compiler, relational.Expression, CallSiteAnalyzer.StripParens(relational.Expression), ctx.Bindings, ctx.Display);
         }
 
         case ConstantPatternSyntax nullConst when CallSiteAnalyzer.IsNullOrDefaultLiteral(nullConst.Expression):
         {
           var leftType = ctx.Model.GetTypeInfo(isPattern.Expression, ctx.Ct).Type;
-          if (leftType is not { IsReferenceType: true } && !CallSiteAnalyzer.IsNullableValueType(leftType)) return false;
+          if (leftType is not { IsReferenceType: true } && !CallSiteAnalyzer.IsNullableValueType(leftType) && !UnionTypes.IsUnion(leftType)) return false;
           // is null  → Negated=true (expected null);
           // is not null → Negated=false (expected non-null).
           ctx.Call.Kind = InterceptionKind.Null;
           ctx.Call.Negated = !patternNegated ^ outerNegated;
-          return CallSiteAnalyzer.SetLeft(ctx.Call, ctx.Compiler, isPattern.Expression, ctx.Bindings, ctx.Display);
+          return CallSiteAnalyzer.SetPatternLeft(ctx, isPattern.Expression);
         }
 
         case ConstantPatternSyntax otherConst when !CallSiteAnalyzer.IsNullOrDefaultLiteral(CallSiteAnalyzer.StripParens(isPattern.Expression)):
         {
           ctx.Call.Kind = InterceptionKind.Equality;
           ctx.Call.Negated = patternNegated ^ outerNegated;
-          return CallSiteAnalyzer.SetLeft(ctx.Call, ctx.Compiler, isPattern.Expression, ctx.Bindings, ctx.Display)
+          return CallSiteAnalyzer.SetPatternLeft(ctx, isPattern.Expression)
                  && CallSiteAnalyzer.SetRight(ctx.Call, ctx.Compiler, otherConst.Expression, CallSiteAnalyzer.StripParens(otherConst.Expression), ctx.Bindings, ctx.Display);
         }
       }
@@ -104,7 +104,7 @@ namespace Assertive.Generators
         // `x is not object` = null check (Negated=true).
         ctx.Call.Kind = InterceptionKind.Null;
         ctx.Call.Negated = patternNegated ^ outerNegated;
-        return CallSiteAnalyzer.SetLeft(ctx.Call, ctx.Compiler, isPattern.Expression, ctx.Bindings, ctx.Display);
+        return CallSiteAnalyzer.SetPatternLeft(ctx, isPattern.Expression);
       }
 
       // `obj is not Type` / `obj is not Type u` degrade — Is kind has no Negated flag.
@@ -112,7 +112,7 @@ namespace Assertive.Generators
 
       ctx.Call.Kind = InterceptionKind.Is;
       ctx.Call.TypeAccessor = ctx.Compiler.TypeAccessor(checkedType);
-      return ctx.Call.TypeAccessor != null && CallSiteAnalyzer.SetLeft(ctx.Call, ctx.Compiler, isPattern.Expression, ctx.Bindings, ctx.Display);
+      return ctx.Call.TypeAccessor != null && CallSiteAnalyzer.SetPatternLeft(ctx, isPattern.Expression);
     }
   }
 }
