@@ -154,7 +154,6 @@ namespace Assertive.Test.Generators.ExtensionMembers
 
     internal static int Call(Func<int> function) => function();
 
-#if NET11_0_OR_GREATER
     [Fact]
     public void Indexers_degrade()
     {
@@ -164,7 +163,6 @@ namespace Assertive.Test.Generators.ExtensionMembers
       AssertFailsDegraded(() => AssertiveAssert.That(() => number?[1] == 6), "number?[1] == 6");
       AssertFailsDegraded(() => AssertiveAssert.That(() => new Number(1) { [1] = 2 }.Value == 6), "new Number(1) { [1] = 2 }.Value == 6");
     }
-#endif
   }
 }
 
@@ -237,9 +235,7 @@ namespace Assertive.Test.Generators.ExtensionMembers.Declarations
       public int Next => number.Value + 1;
       public Number Self => number;
       public static Number operator +(Number left, Number right) => new(left.Value + right.Value);
-#if NET11_0_OR_GREATER
       public int this[int index] { get => index; set { } }
-#endif
     }
   }
 }

@@ -205,7 +205,6 @@ namespace Assertive.Test.Generators.LanguageFeatures
     }
   }
 
-#if NET11_0_OR_GREATER
   public union Pet(Cat, Dog);
 
   public union Number(int, string);
@@ -245,5 +244,4 @@ namespace Assertive.Test.Generators.LanguageFeatures
       AssertFails(() => AssertiveAssert.That(() => array is [1, "c"]), "array[1]: \"c\"", "array[1]: \"b\"");
     }
   }
-#endif
 }

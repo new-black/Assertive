@@ -1,13 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net8.0</TargetFrameworks>
-    <!-- C# 15 unions need runtime types from .NET 11 (built with a .NET 11 SDK in CI). -->
-    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0'))">net8.0;net11.0</TargetFrameworks>
+    <!-- The tests declare C# 15 members: unions need runtime types from .NET 11. -->
+    <TargetFramework>net11.0</TargetFramework>
     <IsPackable>false</IsPackable>
     <Nullable>enable</Nullable>
-    <!-- The tests declare C# 14 members, and C# 15 ones under NET11_0_OR_GREATER. -->
-    <LangVersion>latest</LangVersion>
     <!-- What buildTransitive/Assertive.props does for package consumers; needed explicitly
          here because we reference the generator as a project, not via the package. -->
     <InterceptorsNamespaces>$(InterceptorsNamespaces);Assertive.Generated</InterceptorsNamespaces>
