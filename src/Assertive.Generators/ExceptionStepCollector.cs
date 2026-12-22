@@ -207,7 +207,7 @@ namespace Assertive.Generators
           return;
         }
 
-        if (method.IsStatic || method.ReducedFrom != null)
+        if (method.IsStatic || ExtensionMembers.IsReceiverCall(method))
         {
           AddStaticCallStep(invocation, access, method, bindings, steps);
         }
@@ -288,9 +288,10 @@ namespace Assertive.Generators
       {
         var symbol = _model.GetSymbolInfo(memberAccess, _ct).Symbol;
 
-        // Static members cannot be the cause of a NullReferenceException.
-        var isInstanceMember = symbol is IFieldSymbol { IsStatic: false }
-          or IPropertySymbol { IsStatic: false, IsIndexer: false };
+        // Static members cannot be the cause of a NullReferenceException. Neither can a null
+        // receiver of an extension property: it is passed as an argument.
+        var isInstanceMember = !ExtensionMembers.IsBlockMember(symbol)
+          && symbol is IFieldSymbol { IsStatic: false } or IPropertySymbol { IsStatic: false, IsIndexer: false };
 
         if (!isInstanceMember || memberAccess.Expression is ThisExpressionSyntax or BaseExpressionSyntax)
         {
@@ -341,7 +342,7 @@ namespace Assertive.Generators
       private void AddStaticCallStep(InvocationExpressionSyntax invocation, MemberAccessExpressionSyntax access,
         IMethodSymbol method, IReadOnlyDictionary<string, LambdaBinding>? bindings, List<string> steps)
       {
-        var isExtension = method.ReducedFrom != null;
+        var isExtension = ExtensionMembers.IsReceiverCall(method);
         var receiverEval = isExtension ? Eval(access.Expression, bindings) : null;
         var nodeEval = Eval(invocation, bindings);
 
@@ -354,7 +355,7 @@ namespace Assertive.Generators
                   $"NodeSource = {Quote(Display(invocation))}, " +
                   $"MemberName = {Quote(method.Name)}, " +
                   $"MethodDisplay = {Quote($"{access.Name}{Display(invocation.ArgumentList)}")}, " +
-                  $"StaticTypeName = {Quote(method.ContainingType.ToDisplayString(ShortTypeFormat))}, " +
+                  $"StaticTypeName = {Quote(ExtensionMembers.DeclaringClass(method).ToDisplayString(ShortTypeFormat))}, " +
                    (isExtension ? $"ReceiverSource = {Quote(Display(access.Expression))}, Receiver = {receiverEval ?? "null"}, " : "") +
                   $"Node = {nodeEval ?? "null"}, " +
                   $"{CommonCallInitializers(invocation, method, bindings)} }}");
@@ -596,7 +597,7 @@ namespace Assertive.Generators
       {
         if (method.Name is "Parse" or "TryParse")
         {
-          return method.ContainingType.ToDisplayString(ShortTypeFormat);
+          return ExtensionMembers.DeclaringClass(method).ToDisplayString(ShortTypeFormat);
         }
 
         if (IsSystemConvert(method.ContainingType) && method.Name.StartsWith("To", System.StringComparison.Ordinal))

@@ -125,7 +125,8 @@ namespace Assertive.Generators
             // Awaits paste fine into the async render callback, but the generated file
             // has no using directives: awaitables whose GetAwaiter is an extension
             // method would not bind there. Task and friends use an instance GetAwaiter.
-            if (_model.GetAwaitExpressionInfo(awaitExpression).GetAwaiterMethod is not { IsStatic: false, ReducedFrom: null })
+            if (_model.GetAwaitExpressionInfo(awaitExpression).GetAwaiterMethod is not { IsStatic: false, ReducedFrom: null } getAwaiter
+                || ExtensionMembers.IsBlockMember(getAwaiter))
             {
               return false;
             }
@@ -152,12 +153,12 @@ namespace Assertive.Generators
               return false;
             }
 
-            // Reduced extension calls are rewritten to fully-qualified static calls,
-            // which requires a plain member-access receiver and a nameable static class.
-            if (innerMethod.ReducedFrom != null
+            // Extension calls are rewritten to fully-qualified static calls, which requires
+            // a plain member-access receiver and a nameable static class.
+            if ((innerMethod.ReducedFrom != null || ExtensionMembers.IsBlockMember(innerMethod))
                 && (innerCall.Expression is not MemberAccessExpressionSyntax extensionAccess
                     || !extensionAccess.IsKind(SyntaxKind.SimpleMemberAccessExpression)
-                    || !CallSiteAnalyzer.IsUsableType(innerMethod.ContainingType, _compilation)))
+                    || !CanCallStaticForm(innerMethod)))
             {
               return false;
             }
@@ -168,15 +169,60 @@ namespace Assertive.Generators
           // Pasted member accesses bind outside the declaring type, so the member itself
           // must be accessible from generated code (private/protected members are not).
           case MemberAccessExpressionSyntax memberAccess:
-            if (_model.GetSymbolInfo(memberAccess, _ct).Symbol is { } memberSymbol && !IsAccessibleMember(memberSymbol))
+          {
+            var memberSymbol = _model.GetSymbolInfo(memberAccess, _ct).Symbol;
+
+            if (memberSymbol != null && !IsAccessibleMember(memberSymbol))
+            {
+              return false;
+            }
+
+            // Extension methods are rewritten along with their invocation; an extension
+            // method group (`xs.Any(ys.Has)`) has no static equivalent.
+            if (memberSymbol is IMethodSymbol memberMethod
+                && (memberMethod.ReducedFrom != null || ExtensionMembers.IsBlockMember(memberMethod))
+                && !(memberAccess.Parent is InvocationExpressionSyntax call && call.Expression == memberAccess))
+            {
+              return false;
+            }
+
+            // Extension properties are rewritten to a call of their getter: read-only.
+            if (memberSymbol is IPropertySymbol && ExtensionMembers.IsBlockMember(memberSymbol)
+                && (!CanCallStaticForm(memberSymbol) || IsWriteTarget(memberAccess)))
+            {
+              return false;
+            }
+
+            continue;
+          }
+
+          case ElementAccessExpressionSyntax elementAccess:
+            if (_model.GetSymbolInfo(elementAccess, _ct).Symbol is { } indexerSymbol
+                && (!IsAccessibleMember(indexerSymbol) || ExtensionMembers.IsBlockMember(indexerSymbol)))
             {
               return false;
             }
 
             continue;
 
-          case ElementAccessExpressionSyntax elementAccess:
-            if (_model.GetSymbolInfo(elementAccess, _ct).Symbol is { } indexerSymbol && !IsAccessibleMember(indexerSymbol))
+          // Extension-block members in positions with no static-call rewrite (`x?.Prop`,
+          // user-defined extension operators, property patterns) don't bind in the
+          // generated file, which can't import their namespace.
+          case MemberBindingExpressionSyntax:
+          case BinaryExpressionSyntax:
+          case PrefixUnaryExpressionSyntax:
+          case PostfixUnaryExpressionSyntax:
+          case AssignmentExpressionSyntax:
+            if (ExtensionMembers.IsBlockMember(_model.GetSymbolInfo(node, _ct).Symbol))
+            {
+              return false;
+            }
+
+            continue;
+
+          case SubpatternSyntax { ExpressionColon: { } patternMember }:
+            if (patternMember.Expression.DescendantNodesAndSelf().OfType<SimpleNameSyntax>()
+                .Any(n => ExtensionMembers.IsBlockMember(_model.GetSymbolInfo(n, _ct).Symbol)))
             {
               return false;
             }
@@ -393,6 +439,58 @@ namespace Assertive.Generators
              || _compilation.IsSymbolAccessibleWithin(symbol, _compilation.Assembly);
     }
 
+    /// <summary>
+    /// Whether generated code can call the extension member through its static class. By-ref
+    /// receivers are out: the operand may not be a variable there, and must not be mutated.
+    /// </summary>
+    private bool CanCallStaticForm(ISymbol member)
+    {
+      if (!CallSiteAnalyzer.IsUsableType(ExtensionMembers.DeclaringClass(member), _compilation))
+      {
+        return false;
+      }
+
+      if (!ExtensionMembers.IsBlockMember(member))
+      {
+        return true;
+      }
+
+      return ExtensionMembers.StaticForm(member) is { } form
+             && (member.IsStatic
+               // Without a receiver to infer from, the type arguments are written out.
+               ? form.TypeArguments.All(t => CallSiteAnalyzer.IsUsableType(t, _compilation))
+               : form.Parameters[0].RefKind is RefKind.None or RefKind.In);
+    }
+
+    private static bool IsWriteTarget(ExpressionSyntax expression)
+    {
+      return expression.Parent switch
+      {
+        AssignmentExpressionSyntax assignment => assignment.Left == expression,
+        PrefixUnaryExpressionSyntax prefix => prefix.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression,
+        PostfixUnaryExpressionSyntax postfix => postfix.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression,
+        _ => false,
+      };
+    }
+
+    /// <summary>
+    /// Source reading the member a property pattern names (`{ Name: ... }`) off an already
+    /// compiled receiver. Null when it can't be expressed in generated code.
+    /// </summary>
+    public string? CompilePatternMember(string receiver, IdentifierNameSyntax name)
+    {
+      var symbol = _model.GetSymbolInfo(name, _ct).Symbol;
+
+      if (!ExtensionMembers.IsBlockMember(symbol))
+      {
+        return $"{receiver}.{name.Identifier.ValueText}";
+      }
+
+      return CanCallStaticForm(symbol!) && ExtensionMembers.StaticForm(symbol!) is { } getter
+        ? $"{getter.ContainingType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}.{getter.Name}({receiver})"
+        : null;
+    }
+
     private static bool IsMemberNamePosition(SimpleNameSyntax name)
     {
       return (name.Parent is MemberAccessExpressionSyntax ma && ma.Name == name)
@@ -405,9 +503,10 @@ namespace Assertive.Generators
 
     /// <summary>
     /// Renders typed operand code: type/namespace qualifiers become fully-qualified names
-    /// and reduced extension calls become static calls (`xs.Count()` to
-    /// `global::System.Linq.Enumerable.Count(xs)`), since the generated file has no
-    /// using directives.
+    /// and extension calls become static calls (`xs.Count()` to
+    /// `global::System.Linq.Enumerable.Count(xs)`, an extension property `x.IsUnit` to
+    /// `global::Ns.IntExtensions.get_IsUnit(x)`), since the generated file has no using
+    /// directives.
     /// </summary>
     private sealed class TypedRenderRewriter : CSharpSyntaxRewriter
     {
@@ -625,7 +724,8 @@ namespace Assertive.Generators
         var symbol = _model.GetSymbolInfo(node, _ct).Symbol as IMethodSymbol;
         var visited = (InvocationExpressionSyntax?)base.VisitInvocationExpression(node);
 
-        if (symbol is not { ReducedFrom: not null } || visited == null)
+        if (symbol == null || visited == null
+            || (symbol.ReducedFrom == null && !ExtensionMembers.IsBlockMember(symbol)))
         {
           return visited;
         }
@@ -637,13 +737,51 @@ namespace Assertive.Generators
           return visited;
         }
 
-        var staticClass = symbol.ContainingType.ToDisplayString(QualifiedFormatFor(node));
         var typeArguments = access.Name is GenericNameSyntax generic ? generic.TypeArgumentList.ToString() : "";
-        var arguments = new List<string> { access.Expression.ToString() };
-        arguments.AddRange(visited.ArgumentList.Arguments.Select(a => a.ToString()));
 
-        return SyntaxFactory.ParseExpression($"{staticClass}.{symbol.Name}{typeArguments}({string.Join(", ", arguments)})")
-          .WithTriviaFrom(visited);
+        return RenderStaticCall(node, symbol, symbol.Name, typeArguments, access.Expression,
+          visited.ArgumentList.Arguments.Select(a => a.ToString()));
+      }
+
+      public override SyntaxNode? VisitMemberAccessExpression(MemberAccessExpressionSyntax node)
+      {
+        var visited = base.VisitMemberAccessExpression(node);
+
+        if (visited is not MemberAccessExpressionSyntax access
+            || _model.GetSymbolInfo(node, _ct).Symbol is not IPropertySymbol property
+            || !ExtensionMembers.IsBlockMember(property))
+        {
+          return visited;
+        }
+
+        return RenderStaticCall(node, property, "get_" + property.Name, "", access.Expression, []);
+      }
+
+      private SyntaxNode RenderStaticCall(ExpressionSyntax node, ISymbol member, string methodName,
+        string typeArguments, ExpressionSyntax receiver, IEnumerable<string> arguments)
+      {
+        var format = QualifiedFormatFor(node);
+
+        if (!member.IsStatic)
+        {
+          arguments = arguments.Prepend(receiver.ToString());
+        }
+        else if (ExtensionMembers.StaticForm(member) is { } form)
+        {
+          // `List<int>.Create()`: the receiver type carries the block's type arguments and
+          // disappears in the static form.
+          typeArguments = ExtensionMembers.TypeArgumentList(form, format);
+        }
+        else
+        {
+          Failed = true;
+          return node;
+        }
+
+        var staticClass = ExtensionMembers.DeclaringClass(member).ToDisplayString(format);
+
+        return SyntaxFactory.ParseExpression($"{staticClass}.{methodName}{typeArguments}({string.Join(", ", arguments)})")
+          .WithTriviaFrom(node);
       }
     }
 
@@ -739,6 +877,9 @@ namespace Assertive.Generators
         case MemberAccessExpressionSyntax memberAccess when memberAccess.IsKind(SyntaxKind.SimpleMemberAccessExpression):
           switch (_model.GetSymbolInfo(memberAccess, _ct).Symbol)
           {
+            case IPropertySymbol extensionProperty when ExtensionMembers.IsBlockMember(extensionProperty):
+              return CompileReflectiveStaticCall(memberAccess, [], extensionProperty, captures, bindings);
+
             case IFieldSymbol { IsStatic: true } staticField:
               // Includes enum constants like MyEnum.B on a private nested enum.
               return StaticMember(staticField.ContainingType, MetadataName(staticField));
@@ -780,6 +921,7 @@ namespace Assertive.Generators
           var rightType = _model.GetTypeInfo(binary.Right, _ct).Type;
 
           if (leftType == null || rightType == null
+              || ExtensionMembers.IsBlockMember(_model.GetSymbolInfo(binary, _ct).Symbol)
               || !CallSiteAnalyzer.IsUsableType(leftType, _compilation) || !CallSiteAnalyzer.IsUsableType(rightType, _compilation))
           {
             return null;
@@ -856,7 +998,7 @@ namespace Assertive.Generators
           // compiled with its parameter bound reflectively.
           if (method is { ReducedFrom: not null, Parameters.Length: 1, Name: "Count", ContainingType.Name: "Enumerable" }
               && method.ContainingType.ContainingNamespace is { Name: "Linq", ContainingNamespace: { Name: "System", ContainingNamespace.IsGlobalNamespace: true } }
-              && CompileReflectiveStaticCall(invocation, method, captures, bindings) is null
+              && CompileReflectiveStaticCall(invocation.Expression, invocation.ArgumentList.Arguments, method, captures, bindings) is null
               && invocation.Expression is MemberAccessExpressionSyntax filteredCountAccess
               && filteredCountAccess.IsKind(SyntaxKind.SimpleMemberAccessExpression)
               && invocation.ArgumentList.Arguments.Count == 1
@@ -881,9 +1023,9 @@ namespace Assertive.Generators
               : null;
           }
 
-          if (method.IsStatic || method.ReducedFrom != null)
+          if (method.IsStatic || ExtensionMembers.IsReceiverCall(method))
           {
-            return CompileReflectiveStaticCall(invocation, method, captures, bindings)
+            return CompileReflectiveStaticCall(invocation.Expression, invocation.ArgumentList.Arguments, method, captures, bindings)
                    ?? CompileReflectiveLinqCall(invocation, method, captures, bindings)
                    ?? CompileReflectiveUntypedStaticCall(invocation, method, captures, bindings);
           }
@@ -937,20 +1079,22 @@ namespace Assertive.Generators
     }
 
     /// <summary>
-    /// A static or (reduced) extension call whose full signature is nameable: emitted as
+    /// A static call, extension call or extension property read whose full signature is nameable: emitted as
     /// a typed static call with explicit type arguments, each non-lambda argument compiled
     /// reflectively and cast to its parameter type, lambda-literal arguments pasted typed.
     /// This bridges reflective receivers (private element types upstream) into typed
     /// static calls (int.Parse, Enumerable.Where, ...).
     /// </summary>
-    private string? CompileReflectiveStaticCall(InvocationExpressionSyntax invocation, IMethodSymbol method,
+    private string? CompileReflectiveStaticCall(ExpressionSyntax target, SeparatedSyntaxList<ArgumentSyntax> arguments, ISymbol member,
       List<(string Name, string? Type)> captures, IReadOnlyDictionary<string, CallSiteAnalyzer.LambdaBinding>? bindings)
     {
-      var constructed = method.ReducedFrom != null ? method.GetConstructedReducedFrom() : method;
+      var isExtension = member is IMethodSymbol { ReducedFrom: not null } || ExtensionMembers.IsBlockMember(member);
+      var hasReceiver = isExtension && !member.IsStatic;
+      var constructed = isExtension ? ExtensionMembers.StaticForm(member) : member as IMethodSymbol;
 
       if (constructed == null
-          || !IsAccessibleMember(method)
-          || !CallSiteAnalyzer.IsUsableType(method.ContainingType, _compilation)
+          || !IsAccessibleMember(member)
+          || !CallSiteAnalyzer.IsUsableType(constructed.ContainingType, _compilation)
           || constructed.TypeArguments.Any(t => !CallSiteAnalyzer.IsUsableType(t, _compilation))
           || constructed.Parameters.Any(p => p.RefKind != RefKind.None || p.IsParams))
       {
@@ -959,9 +1103,9 @@ namespace Assertive.Generators
 
       var syntaxArguments = new List<ExpressionSyntax>();
 
-      if (method.ReducedFrom != null)
+      if (hasReceiver)
       {
-        if (invocation.Expression is not MemberAccessExpressionSyntax access
+        if (target is not MemberAccessExpressionSyntax access
             || !access.IsKind(SyntaxKind.SimpleMemberAccessExpression))
         {
           return null;
@@ -971,13 +1115,12 @@ namespace Assertive.Generators
       }
 
       // Sort named arguments to parameter positions; positional args pass through unchanged.
-      // For reduced extension methods, `constructed.Parameters[0]` is the receiver (already
+      // For extension members, `constructed.Parameters[0]` is the receiver (already
       // added above from access.Expression), so only match against the remaining parameters.
-      var callParameters = method.ReducedFrom != null
+      var callParameters = hasReceiver
         ? constructed.Parameters.RemoveAt(0)
         : constructed.Parameters;
-      var sortedArgs = GetArgumentExpressionsInParameterOrder(
-        invocation.ArgumentList.Arguments, callParameters);
+      var sortedArgs = GetArgumentExpressionsInParameterOrder(arguments, callParameters);
       if (sortedArgs == null) return null;
       syntaxArguments.AddRange(sortedArgs);
 
@@ -1019,13 +1162,10 @@ namespace Assertive.Generators
         rendered.Add($"(({parameterTypeFqn})({compiled}))");
       }
 
-      var typeArguments = constructed.TypeArguments.Length > 0
-        ? $"<{string.Join(", ", constructed.TypeArguments.Select(t => t.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)))}>"
-        : "";
+      var typeArguments = ExtensionMembers.TypeArgumentList(constructed, SymbolDisplayFormat.FullyQualifiedFormat);
+      var containingType = constructed.ContainingType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
 
-      var containingType = method.ContainingType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
-
-      return $"{containingType}.{method.Name}{typeArguments}({string.Join(", ", rendered)})";
+      return $"{containingType}.{constructed.Name}{typeArguments}({string.Join(", ", rendered)})";
     }
 
     /// <summary>
@@ -1073,6 +1213,7 @@ namespace Assertive.Generators
       List<(string Name, string? Type)> captures, IReadOnlyDictionary<string, CallSiteAnalyzer.LambdaBinding>? bindings)
     {
       if (method.ReducedFrom != null
+          || ExtensionMembers.IsBlockMember(method)
           || method.IsGenericMethod
           || method.Parameters.Any(p => p.RefKind != RefKind.None || p.IsParams)
           || !HasSingleStaticOverload(method)
@@ -1196,7 +1337,8 @@ namespace Assertive.Generators
         return $"typeof({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})";
       }
 
-      if (type is not INamedTypeSymbol { IsGenericType: false, IsFileLocal: false, ContainingType: { } parent })
+      if (ExtensionMembers.IsBlock(type)
+          || type is not INamedTypeSymbol { IsGenericType: false, IsFileLocal: false, ContainingType: { } parent })
       {
         return null;
       }

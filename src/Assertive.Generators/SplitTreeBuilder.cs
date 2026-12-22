@@ -433,9 +433,11 @@ namespace Assertive.Generators
         if (subpat.NameColon == null) return null; // positional patterns not yet supported
 
         var propName = subpat.NameColon.Name.Identifier.ValueText;
+        if (compiler.CompilePatternMember(receiver, subpat.NameColon.Name) is not { } propSource) return null;
+
         var propLocalsBefore = call.CapturedLocals.Count;
         var propLeaf = BuildPropertyLeaf(
-          $"{receiver}.{propName}", $"{subjectDisplay}.{propName}",
+          propSource, $"{subjectDisplay}.{propName}",
           subpat.Pattern, compiler, patternBindings);
         if (propLeaf == null) return null;
 
@@ -554,8 +556,10 @@ namespace Assertive.Generators
           {
             if (subpat.NameColon == null) return null;
             var propName = subpat.NameColon.Name.Identifier.ValueText;
+            if (compiler.CompilePatternMember(leftSource, subpat.NameColon.Name) is not { } subSource) return null;
+
             var subLeaf = BuildPropertyLeaf(
-              $"{leftSource}.{propName}", $"{leftDisplay}.{propName}",
+              subSource, $"{leftDisplay}.{propName}",
               subpat.Pattern, compiler, bindings);
             if (subLeaf == null) return null;
             chain = new SplitPart { Kind = "AndAlso", Left = chain, Right = subLeaf };

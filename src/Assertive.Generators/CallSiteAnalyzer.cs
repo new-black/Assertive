@@ -309,9 +309,9 @@ namespace Assertive.Generators
           parts.Add("IsMethodCall = true");
           parts.Add($"MemberName = {SplitTreeBuilder.Quote(method.Name)}");
           parts.Add($"ParameterCount = {parameterCount}");
-          parts.Add($"IsExtension = {(method.IsExtensionMethod ? "true" : "false")}");
+          parts.Add($"IsExtension = {(method.IsExtensionMethod || ExtensionMembers.IsReceiverCall(method) ? "true" : "false")}");
 
-          if (compiler.TypeAccessor(method.ContainingType) is { } declaringType)
+          if (compiler.TypeAccessor(ExtensionMembers.DeclaringClass(method)) is { } declaringType)
           {
             parts.Add($"DeclaringType = {declaringType}");
           }
@@ -351,7 +351,7 @@ namespace Assertive.Generators
           parts.Add("IsMethodCall = false");
           parts.Add($"MemberName = {SplitTreeBuilder.Quote(property.Name)}");
 
-          if (compiler.TypeAccessor(property.ContainingType) is { } declaringType)
+          if (compiler.TypeAccessor(ExtensionMembers.DeclaringClass(property)) is { } declaringType)
           {
             parts.Add($"DeclaringType = {declaringType}");
           }
@@ -664,7 +664,8 @@ namespace Assertive.Generators
         case IArrayTypeSymbol array:
           return IsUsableType(array.ElementType, compilation);
         case INamedTypeSymbol named:
-          if (named.IsAnonymousType || named.IsFileLocal || named.IsRefLikeType || named.TypeKind == TypeKind.Dynamic)
+          if (named.IsAnonymousType || named.IsFileLocal || named.IsRefLikeType || named.TypeKind == TypeKind.Dynamic
+              || ExtensionMembers.IsBlock(named))
           {
             return false;
           }
