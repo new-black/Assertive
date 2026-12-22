@@ -16,8 +16,8 @@ ASSERTIVE_PKG="artifacts/Assertive.${VERSION}.nupkg"
 XUNIT_PKG="artifacts/Assertive.xUnit.${VERSION}.nupkg"
 XUNIT_V3_PKG="artifacts/Assertive.xUnit.v3.${VERSION}.nupkg"
 # Assertive.Mocking is versioned independently of the core package, so discover whatever version
-# pack.sh produced rather than assuming it matches $VERSION.
-MOCKING_PKG="$(ls artifacts/Assertive.Mocking.*.nupkg 2>/dev/null | head -n1 || true)"
+# is newest in artifacts/ rather than assuming it matches $VERSION.
+MOCKING_PKG="$(ls artifacts/Assertive.Mocking.*.nupkg 2>/dev/null | sort -V | tail -n1 || true)"
 
 echo "Pushing Assertive packages version ${VERSION} to NuGet..."
 
