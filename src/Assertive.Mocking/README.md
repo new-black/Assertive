@@ -57,6 +57,7 @@ Like Assertive itself, mocking is produced by a source generator that relies on 
   - [Call counts](#call-counts)
   - [No unexpected calls](#no-unexpected-calls)
   - [Call order](#call-order)
+- [Generic methods](#generic-methods)
 - [Capturing arguments](#capturing-arguments)
 - [Properties, indexers and events](#properties-indexers-and-events)
 - [Arranging an entire method at once](#arranging-an-entire-method-at-once)
@@ -317,6 +318,34 @@ Mock.InOrder(repo, r =>
 
 `InOrder` uses exact argument values. Argument matchers (`Any<T>`, `IsIn`, …) are **not** supported inside it: calls inside `InOrder` are not intercepted, so a matcher would silently become `default(T)`. The runtime detects this and throws a clear `InvalidOperationException` instead of comparing against `null`.
 
+## Generic methods
+
+Generic methods are arranged and verified per type argument, so `Get<Order>` and `Get<Invoice>` are separate:
+
+```csharp
+var store = A<IDocumentStore>();
+
+store.Get<Order>(1).Returns(new Order { Id = 1 });
+store.Get<Invoice>(Any<int>()).Returns(new Invoice());
+When(() => store.Save(Any<Order>())).Throws(new InvalidOperationException("read-only"));
+
+sut.Process(1);
+
+Received(() => store.Get<Order>(1));
+DidNotReceive(() => store.Save(Any<Invoice>()));
+```
+
+The type arguments have to be the same as in the actual call: an arrangement for `Save<IDocument>` does not apply to `Save<Order>`, even though `Order` implements `IDocument`. There is no way to arrange or verify a method for every type argument at once.
+
+Calls that are not arranged return the same defaults as other methods. The exception is a return type that contains the type parameter, such as `IRepository<T> GetRepository<T>()`: it returns `null` instead of an auto-mock, because the mock class has to be generated at compile time. Arrange it with `A<IRepository<Order>>()`.
+
+To arrange an entire method, write out the type arguments of `Any` as well: the parameter types, followed by the return type if there is one.
+
+```csharp
+Any<int, Order>(store.Get<Order>).Returns(new Order());
+Any<Order>(store.Save<Order>).Does(saved.Add);
+```
+
 ## Capturing arguments
 
 Use `Capture<T>` to record the arguments a method was called with and inspect them later:
@@ -532,7 +561,7 @@ The generated mock members are fully static and reflection-free. Two runtime hel
 
 ## Limitations
 
-- **Generic methods** cannot be arranged. Interface mocks throw `NotSupportedException` when an unarranged generic method is called; on class mocks, abstract generic methods are emitted as throwing stubs so the type still compiles, while non-abstract generic methods are not overridden at all and run the real base implementation.
+- **Generic methods** can only be arranged for specific type arguments, not for all of them at once, and `Any(mock.Method)` needs them written out (see [Generic methods](#generic-methods)). A generic method with a type parameter that `allows ref struct` is treated like a member with a ref struct, below.
 - **Members with a ref struct** (such as `Span<T>` or `ReadOnlySpan<T>`), **a pointer or a `ref` return** in their signature cannot be arranged or verified (arranging a method like that reports `MOCK003`). They don't get in the way of the type's other members, so `A<Stream>()` works. When called, they run the default interface implementation or the base class's implementation if there is one, and otherwise throw `NotSupportedException`. Implementing a member with a pointer requires `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>` in the test project.
 - **`ref` / `out` / `in` / `ref readonly` parameters** are supported for recording, arrangement (`ReturnsWithOuts` / `SetsOuts`) and verification, but argument matchers cannot be used in calls to methods that have them (the compiler reports `MOCK003`).
 - **Indexers** can only be arranged and verified with exact arguments: using a matcher in one is a compile error (`MOCK006`).
@@ -540,4 +569,4 @@ The generated mock members are fully static and reflection-free. Two runtime hel
 - **Non-virtual class members** cannot be arranged: arranging one is a compile error (`MOCK002`). This applies to `A<T>(m => m.NonVirtual(...).Returns(...))` and the standalone `m.NonVirtual(...).Returns(...)` form.
 - **Explicit interface implementations** on a mocked class cannot be intercepted and run the real implementation; the compiler reports `MOCK005` at the `A<T>()` call site.
 - **Unmockable types** are rejected at compile time with `MOCK001`: sealed and static classes, records, classes with no accessible constructor, interfaces with `static abstract` members, `closed` classes from another assembly, and types with an abstract member that the test project can't implement: one with a pointer when unsafe code is not allowed, or an instance operator (`void operator +=(int x)`) when `LangVersion` is below 14.
-- **`Wrap<T>`** only supports non-generic interface types. Generic interface methods are implemented as throwing stubs (they compile but throw `NotSupportedException` when called). Members with a ref struct, a pointer or a `ref` return are passed on to the real object, but not recorded.
+- **`Wrap<T>`** only supports non-generic interface types. Members with a ref struct, a pointer or a `ref` return are passed on to the real object, but not recorded.

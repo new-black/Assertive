@@ -165,11 +165,11 @@ namespace Assertive.Mocking
       try { call(); }
       catch { MockBase.AbortGlobalCapture(); throw; }
 
-      var (mock, captured, matchSpec) = MockBase.EndGlobalCapture();
+      var (mock, captured, match) = MockBase.EndGlobalCapture();
 
-      var matches = matchSpec is { } spec
-        ? new System.Func<MockInvocation, bool>(c => c.Method == spec.Method && spec.Match(c.Arguments))
-        : c => c.Method == captured.Method && mock.ArgumentsMatchEqual(captured.Arguments, c.Arguments);
+      var matches = match is not null
+        ? new System.Func<MockInvocation, bool>(c => c.Member == captured.Member && match(c.Arguments))
+        : c => MockBase.IsSameCall(captured, c);
 
       var count = System.Linq.Enumerable.Count(mock.Calls, matches);
 
@@ -198,7 +198,7 @@ namespace Assertive.Mocking
       try { call(); }
       finally { MockBase.EndArrangeProbe(previousProbe); ClearMatchers(); }
       var (mock, captured, match) = MockBase.CurrentCapture();
-      return new WhenBuilder(mock, captured.Method, match);
+      return new WhenBuilder(mock, captured.Member, match);
     }
   }
 
@@ -206,26 +206,26 @@ namespace Assertive.Mocking
   public readonly struct WhenBuilder
   {
     private readonly MockBase _mock;
-    private readonly string _method;
+    private readonly MemberKey _member;
     private readonly Func<object?[], bool> _match;
 
-    internal WhenBuilder(MockBase mock, string method, Func<object?[], bool> match)
+    internal WhenBuilder(MockBase mock, MemberKey member, Func<object?[], bool> match)
     {
       _mock = mock;
-      _method = method;
+      _member = member;
       _match = match;
     }
 
     /// <summary>Makes the call fault with <paramref name="exception"/> (synchronously, or as a faulted task for async methods).</summary>
-    public void Throws(System.Exception exception) => _mock.AddSetup(_method, _match, _ => new MockFault(exception));
+    public void Throws(System.Exception exception) => _mock.AddSetup(_member, _match, _ => new MockFault(exception));
 
     /// <summary>Makes the call fault with a new <typeparamref name="TException"/>.</summary>
     public void Throws<TException>() where TException : System.Exception, new()
-      => _mock.AddSetup(_method, _match, _ => new MockFault(new TException()));
+      => _mock.AddSetup(_member, _match, _ => new MockFault(new TException()));
 
     /// <summary>Runs <paramref name="callback"/> (with the call arguments) when the call happens.</summary>
     public void Does(System.Action<object?[]> callback)
-      => _mock.AddSetup(_method, _match, args =>
+      => _mock.AddSetup(_member, _match, args =>
       {
         callback(args);
         return null;
@@ -236,7 +236,7 @@ namespace Assertive.Mocking
     /// when the void call happens.
     /// </summary>
     public void SetsOuts(params object?[] outValues)
-      => _mock.AddSetup(_method, _match, _ => new OutResult(null, outValues));
+      => _mock.AddSetup(_member, _match, _ => new OutResult(null, outValues));
   }
 
   /// <summary>Fluent arrangement verbs for value-returning members, used as <c>mock.Member(args).Verb(...)</c>.</summary>

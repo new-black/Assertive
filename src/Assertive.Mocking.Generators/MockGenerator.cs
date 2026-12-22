@@ -148,7 +148,7 @@ namespace Assertive.Mocking.Generators
         foreach (var d in diags) if (d is not null) spc.ReportDiagnostic(d);
       });
 
-      // MOCK003: warn when a generic or ref/out member is arranged inside an arrange context.
+      // MOCK003: warn when an unsupported member is arranged inside an arrange context.
       var mock003Diagnostics = context.SyntaxProvider.CreateSyntaxProvider(
           predicate: static (node, _) => IsMemberCall(node),
           transform: static (ctx, ct) => ExtractMock003(ctx, ct))
@@ -911,7 +911,6 @@ namespace Assertive.Mocking.Generators
       // replace a real call. (Instance calls on real objects are handled at runtime by the
       // generated interceptor's IMockObject guard.)
       if (ctx.SemanticModel.GetSymbolInfo(invocation, ct).Symbol is not IMethodSymbol method
-          || method.IsGenericMethod
           || method.IsStatic
           || method.IsExtensionMethod
           || UnsupportedMembers.Reason(method) is not null
@@ -990,9 +989,14 @@ namespace Assertive.Mocking.Generators
         return null;
       }
 
-      var parameters = method.Parameters.Select(p =>
+      // The interceptor of a generic method has to be generic as well: the type arguments may not be
+      // accessible in generated code (a private nested class), or be type parameters themselves.
+      var declared = method.IsGenericMethod ? method.OriginalDefinition : method;
+      var names = method.IsGenericMethod ? new TypeParameterNames(declared) : null;
+
+      var parameters = declared.Parameters.Select(p =>
       {
-        var typeFqn = SymbolText.Type(p.Type);
+        var typeFqn = SymbolText.Type(p.Type, names);
         // typeof(...) can't take reference-type nullable annotations or dynamic; value-type ? is preserved.
         var typeofFqn = p.Type.IsValueType ? typeFqn : p.Type.TypeKind == TypeKind.Dynamic ? "object" : typeFqn.Replace("?", "");
         var defaultLiteral = !p.IsParams && p.IsOptional ? FormatDefaultLiteral(p, typeFqn) : null;
@@ -1000,10 +1004,13 @@ namespace Assertive.Mocking.Generators
       }).ToImmutableArray();
 
       return new MatcherCall(
-        method.ContainingType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat),
+        SymbolText.Type(declared.ContainingType, names),
         method.Name,
-        method.ReturnsVoid ? null : SymbolText.Type(method.ReturnType),
-        method.ReturnsVoid ? null : SymbolText.Pattern(method.ReturnType),
+        names?.All ?? ImmutableArray<string>.Empty,
+        method.Arity,
+        names?.Constraints ?? "",
+        method.ReturnsVoid ? null : SymbolText.Type(declared.ReturnType, names),
+        method.ReturnsVoid ? null : SymbolText.Pattern(declared.ReturnType, names),
         parameters,
         kinds.ToImmutableArray(),
         paramsElementKinds.ToImmutableArray(),
@@ -1217,7 +1224,7 @@ namespace Assertive.Mocking.Generators
     private static string? GetUnmockableReason(INamedTypeSymbol type, Compilation compilation)
     {
       // Open generics (any unbound type parameter anywhere in the argument tree) cannot be mocked.
-      if (type.IsGenericType && type.TypeArguments.Any(HasOpenTypeArgument))
+      if (HasOpenTypeArgument(type))
       {
         return "it is an open generic type (only closed generic interfaces are supported)";
       }
@@ -1368,7 +1375,8 @@ namespace Assertive.Mocking.Generators
     private static IEnumerable<ISymbol> MockedMembers(INamedTypeSymbol type) =>
       (type.TypeKind == TypeKind.Class
         ? ClassOverridableMembers(type)
-        : new[] { type }.Concat(type.AllInterfaces).SelectMany(i => i.GetMembers()))
+        : new[] { type }.Concat(type.AllInterfaces).SelectMany(i => i.GetMembers())
+          .Where(member => !member.IsStatic && member.DeclaredAccessibility != Accessibility.Private))
       .Where(member => member is IMethodSymbol { MethodKind: MethodKind.Ordinary } or IPropertySymbol or IEventSymbol
                        || SymbolText.IsInstanceOperator(member));
 
@@ -1406,7 +1414,7 @@ namespace Assertive.Mocking.Generators
             // implementation stub so the class still satisfies the base interface contract.
             var returnFqn = m.ReturnsVoid ? "void" : SymbolText.Type(m.ReturnType);
             var body = m.ReturnsVoid ? "{ }" : "=> default!;";
-            stubs.Add($"    {returnFqn} {SymbolText.Type(m.ContainingType)}.{SymbolText.DeclaredName(m)}({SymbolText.ParameterList(m.Parameters)}) {body}");
+            stubs.Add($"    {returnFqn} {SymbolText.Type(m.ContainingType)}.{SymbolText.DeclaredName(m)}{SymbolText.TypeParameterList(m)}({SymbolText.ParameterList(m.Parameters)}){SymbolText.Constraints(m.TypeParameters, inherited: true)} {body}");
           }
           else
           {
@@ -1421,6 +1429,8 @@ namespace Assertive.Mocking.Generators
               // An operator has no name that a test would recognize in a failure.
               isOperator ? SymbolText.DeclaredName(m) : m.Name,
               SymbolText.DeclaredName(m),
+              m.TypeParameters.Select(tp => SymbolText.Identifier(tp.Name)).ToImmutableArray(),
+              SymbolText.Constraints(m.TypeParameters, inherited: isClass),
               isOperator,
               m.ReturnsVoid ? null : SymbolText.Type(m.ReturnType),
               m.ReturnsVoid ? null : SymbolText.Pattern(m.ReturnType),
@@ -1568,7 +1578,14 @@ namespace Assertive.Mocking.Generators
     /// <summary>Stable key for a method: name, type parameter count and parameter types, so overloads stay distinct.</summary>
     private static string MethodKey(IMethodSymbol method) =>
       $"{method.Name}`{method.Arity}|" + string.Join("|", method.Parameters.Select(p =>
-        (p.RefKind == RefKind.None ? "" : "ref ") + SymbolText.Type(p.Type)));
+        (p.RefKind == RefKind.None ? "" : "ref ") + TypeKey(p.Type)));
+
+    /// <summary>The type, with type parameters of the method by position: an override may name them differently.</summary>
+    private static string TypeKey(ITypeSymbol type) =>
+      string.Concat(type.ToDisplayParts(SymbolDisplayFormat.FullyQualifiedFormat).Select(part =>
+        part.Symbol is ITypeParameterSymbol { TypeParameterKind: TypeParameterKind.Method } typeParameter
+          ? $"!!{typeParameter.Ordinal}"
+          : part.ToString()));
 
     private static bool IsOverridableAccessibility(ISymbol symbol)
       => symbol.DeclaredAccessibility is Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal;
@@ -1725,7 +1742,7 @@ namespace Assertive.Mocking.Generators
 
       // Only closed generic interfaces can be auto-mocked. Generic classes are excluded because
       // they are typically data types (potentially with required members) rather than service interfaces.
-      if (type.IsGenericType && (type.TypeKind != TypeKind.Interface || type.TypeArguments.Any(HasOpenTypeArgument)))
+      if (type.IsGenericType && (type.TypeKind != TypeKind.Interface || HasOpenTypeArgument(type)))
       {
         return false;
       }
@@ -1753,9 +1770,14 @@ namespace Assertive.Mocking.Generators
       return true;
     }
 
-    private static bool HasOpenTypeArgument(ITypeSymbol t) =>
-      t.Kind == SymbolKind.TypeParameter ||
-      (t is INamedTypeSymbol named && named.TypeArguments.Any(HasOpenTypeArgument));
+    private static bool HasOpenTypeArgument(ITypeSymbol type) => type switch
+    {
+      ITypeParameterSymbol => true,
+      IArrayTypeSymbol array => HasOpenTypeArgument(array.ElementType),
+      INamedTypeSymbol named => named.TypeArguments.Any(HasOpenTypeArgument)
+        || (named.ContainingType is { } containing && HasOpenTypeArgument(containing)),
+      _ => false,
+    };
 
     private static string SanitizedName(INamedTypeSymbol iface)
     {
@@ -1819,7 +1841,7 @@ namespace Assertive.Mocking.Generators
         var wrappedCallArgs = string.Join(", ", method.Parameters.Select(p => SymbolText.Argument(p.Mod, p.Name)));
         var wrappedCall = method.IsOperator
           ? SymbolText.OperatorStatement(method.DeclaredName, "__wrapped", string.Concat(method.Parameters.Select(p => p.Name)))
-          : $"__wrapped.{method.DeclaredName}({wrappedCallArgs});";
+          : $"__wrapped.{method.CalledName}({wrappedCallArgs});";
         var inArgs = method.Parameters.Where(p => p.Mod != "out ").Select(p => p.Name).ToArray();
         var argsArray = inArgs.Length == 0
           ? "global::System.Array.Empty<object>()"
@@ -1833,13 +1855,13 @@ namespace Assertive.Mocking.Generators
 
         if (method.ReturnKind == ReturnKind.Void)
         {
-          sb.AppendLine($"    public void {method.DeclaredName}({parameters})");
+          sb.AppendLine($"    public void {method.CalledName}({parameters}){method.Constraints}");
           sb.AppendLine("    {");
           if (hasOutParams)
           {
             sb.AppendLine($"      var __args = {argsArray};");
             var captureReturn = outDefaults.Length > 0 ? $"{{ {outDefaults} return; }}" : "return;";
-            sb.AppendLine($"      if (OnCall(\"{method.Name}\", __args, typeof(void), out var __r, out var __matched)) {captureReturn}");
+            sb.AppendLine($"      if (OnCall({method.RecordedAs}, __args, typeof(void), out var __r, out var __matched)) {captureReturn}");
             sb.AppendLine("      if (__r is global::Assertive.Mocking.Runtime.MockFault __f) throw __f.Exception;");
             sb.AppendLine("      if (__matched && __r is global::Assertive.Mocking.Runtime.OutResult __out)");
             sb.AppendLine("      {");
@@ -1853,7 +1875,7 @@ namespace Assertive.Mocking.Generators
           }
           else
           {
-            sb.AppendLine($"      if (OnCall(\"{method.Name}\", {argsArray}, typeof(void), out var __r, out var __matched)) return;");
+            sb.AppendLine($"      if (OnCall({method.RecordedAs}, {argsArray}, typeof(void), out var __r, out var __matched)) return;");
             sb.AppendLine("      if (__r is global::Assertive.Mocking.Runtime.MockFault __f) throw __f.Exception;");
             sb.AppendLine($"      if (!__matched) {wrappedCall}");
           }
@@ -1861,13 +1883,13 @@ namespace Assertive.Mocking.Generators
         }
         else
         {
-          sb.AppendLine($"    public {method.ReturnTypeFqn} {method.DeclaredName}({parameters})");
+          sb.AppendLine($"    public {method.ReturnTypeFqn} {method.CalledName}({parameters}){method.Constraints}");
           sb.AppendLine("    {");
           sb.AppendLine($"      var __args = {argsArray};");
           if (hasOutParams)
           {
             var captureReturn = outDefaults.Length > 0 ? $"{{ {outDefaults} return default; }}" : "return default;";
-            sb.AppendLine($"      if (OnCall(\"{method.Name}\", __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) {captureReturn}");
+            sb.AppendLine($"      if (OnCall({method.RecordedAs}, __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) {captureReturn}");
             sb.AppendLine("      if (__matched)");
             sb.AppendLine("      {");
             var faultRetStr = FaultReturn(method);
@@ -1887,17 +1909,17 @@ namespace Assertive.Mocking.Generators
             sb.AppendLine("      }");
             if (outDefaults.Length > 0)
               sb.AppendLine($"      {outDefaults}");
-            sb.AppendLine($"      return __wrapped.{method.DeclaredName}({wrappedCallArgs});");
+            sb.AppendLine($"      return __wrapped.{method.CalledName}({wrappedCallArgs});");
           }
           else
           {
-            sb.AppendLine($"      if (OnCall(\"{method.Name}\", __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) return default;");
+            sb.AppendLine($"      if (OnCall({method.RecordedAs}, __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) return default;");
             sb.AppendLine("      if (__matched)");
             sb.AppendLine("      {");
             sb.AppendLine($"        if (__r is global::Assertive.Mocking.Runtime.MockFault __f) {FaultReturn(method)}");
             sb.AppendLine($"        return {ReturnIsExpr(method.ReturnTypeFqn!, method.ReturnPattern!, MatchedFallback(method))};");
             sb.AppendLine("      }");
-            sb.AppendLine($"      return __wrapped.{method.DeclaredName}({wrappedCallArgs});");
+            sb.AppendLine($"      return __wrapped.{method.CalledName}({wrappedCallArgs});");
           }
           sb.AppendLine("    }");
         }
@@ -1943,7 +1965,7 @@ namespace Assertive.Mocking.Generators
       }
 
       // These can't be intercepted but must still be implemented so the wrapper class satisfies the
-      // interface: calls go to the wrapped object, except that generic methods throw.
+      // interface: calls go to the wrapped object.
       foreach (var stub in target.Stubs)
         sb.AppendLine(stub);
 
@@ -2451,7 +2473,11 @@ namespace Assertive.Mocking.Generators
 
         sb.AppendLine($"    // {call.DisplayLocation}");
         sb.AppendLine($"    [global::System.Runtime.CompilerServices.InterceptsLocation({call.LocationVersion}, {SymbolDisplay.FormatLiteral(call.LocationData, true)})]");
-        sb.AppendLine($"    public static {returnType} Match_{index}({receiverSignature})");
+        var typeParameters = call.TypeParameters.IsEmpty ? "" : $"<{string.Join(", ", call.TypeParameters)}>";
+        var typeArguments = call.TypeParameters.Skip(call.TypeParameters.Length - call.MethodArity).ToList();
+        var calledMethod = SymbolText.Identifier(call.Method) + (typeArguments.Count == 0 ? "" : $"<{string.Join(", ", typeArguments)}>");
+        var captureTypeArguments = typeArguments.Count == 0 ? "" : $", {TypeArray(typeArguments)}";
+        sb.AppendLine($"    public static {returnType} Match_{index}{typeParameters}({receiverSignature}){call.Constraints}");
         sb.AppendLine("    {");
         sb.AppendLine("      if ((object)__r is global::Assertive.Mocking.Runtime.IMockObject __mock)");
         sb.AppendLine("      {");
@@ -2469,7 +2495,7 @@ namespace Assertive.Mocking.Generators
           sb.AppendLine(line);
         }
 
-        sb.AppendLine($"        __m.CaptureMatchers(\"{call.Method}\", new global::System.Func<object, bool>[] {{ {string.Join(", ", matcherExprs)} }}, new global::System.Type[] {{ {parameterTypes} }}, new object[] {{ {displayArgs} }}, typeof({call.ReturnPattern ?? "void"}));");
+        sb.AppendLine($"        __m.CaptureMatchers(\"{call.Method}\", new global::System.Func<object, bool>[] {{ {string.Join(", ", matcherExprs)} }}, new global::System.Type[] {{ {parameterTypes} }}, new object[] {{ {displayArgs} }}, typeof({call.ReturnPattern ?? "void"}){captureTypeArguments});");
 
         if (call.ReturnTypeFqn != null)
         {
@@ -2485,14 +2511,17 @@ namespace Assertive.Mocking.Generators
         // Drop them rather than leaving them to bind the next predicate arrangement.
         sb.AppendLine("      global::Assertive.Mocking.Mock.ClearPendingMatchers();");
         sb.AppendLine(call.ReturnTypeFqn != null
-          ? $"      return __r.{SymbolText.Identifier(call.Method)}({callArgs});"
-          : $"      __r.{SymbolText.Identifier(call.Method)}({callArgs});");
+          ? $"      return __r.{calledMethod}({callArgs});"
+          : $"      __r.{calledMethod}({callArgs});");
         sb.AppendLine("    }");
         index++;
       }
 
       sb.AppendLine("  }");
     }
+
+    internal static string TypeArray(IEnumerable<string> types) =>
+      $"new global::System.Type[] {{ {string.Join(", ", types.Select(t => $"typeof({t})"))} }}";
 
     /// <summary>Reads at most <paramref name="count"/> elements: the collection may be an endless sequence.</summary>
     private static string ToArray(string collection, int count) =>
@@ -2503,8 +2532,9 @@ namespace Assertive.Mocking.Generators
     {
       var ps = method.Parameters;
 
-      // out/ref params can't be expressed as Action<T>/Func<T> delegates, and an operator is not a method group
-      if (method.IsOperator || ps.Any(p => p.Mod != ""))
+      // out/ref params can't be expressed as Action<T>/Func<T> delegates, an operator is not a method
+      // group, and the type arguments of a generic method are only known where it is used.
+      if (method.IsOperator || method.IsGeneric || ps.Any(p => p.Mod != ""))
       {
         return null;
       }
@@ -2619,13 +2649,13 @@ namespace Assertive.Mocking.Generators
         if (method.ReturnKind == ReturnKind.Void)
         {
           var methodModifier = target.IsClass ? $"{method.AccessModifier}override " : method.AccessModifier;
-          sb.AppendLine($"    {methodModifier}void {method.DeclaredName}({parameters})");
+          sb.AppendLine($"    {methodModifier}void {method.CalledName}({parameters}){method.Constraints}");
           sb.AppendLine("    {");
           if (hasOutParams)
           {
             sb.AppendLine($"      var __args = {argsArray};");
             var captureReturn = outDefaults.Length > 0 ? $"{{ {outDefaults} return; }}" : "return;";
-            sb.AppendLine($"      if ({core}OnCall(\"{method.Name}\", __args, typeof(void), out var __r, out var __matched)) {captureReturn}");
+            sb.AppendLine($"      if ({core}OnCall({method.RecordedAs}, __args, typeof(void), out var __r, out var __matched)) {captureReturn}");
             sb.AppendLine("      if (__r is global::Assertive.Mocking.Runtime.MockFault __f) throw __f.Exception;");
             sb.AppendLine("      if (__matched && __r is global::Assertive.Mocking.Runtime.OutResult __out)");
             sb.AppendLine("      {");
@@ -2634,31 +2664,31 @@ namespace Assertive.Mocking.Generators
             sb.AppendLine("        return;");
             sb.AppendLine("      }");
             if (method.CallBase)
-              sb.AppendLine($"      if (!__matched) base.{method.DeclaredName}({baseCallArgs});");
+              sb.AppendLine($"      if (!__matched) base.{method.CalledName}({baseCallArgs});");
             if (outDefaults.Length > 0)
               sb.AppendLine($"      {outDefaults}");
           }
           else
           {
-            sb.AppendLine($"      if ({core}OnCall(\"{method.Name}\", {argsArray}, typeof(void), out var __r, out var __matched)) return;");
+            sb.AppendLine($"      if ({core}OnCall({method.RecordedAs}, {argsArray}, typeof(void), out var __r, out var __matched)) return;");
             sb.AppendLine("      if (__r is global::Assertive.Mocking.Runtime.MockFault __f) throw __f.Exception;");
             if (method.CallBase)
-              sb.AppendLine($"      if (!__matched) base.{method.DeclaredName}({baseCallArgs});");
+              sb.AppendLine($"      if (!__matched) base.{method.CalledName}({baseCallArgs});");
           }
           sb.AppendLine("    }");
           continue;
         }
 
-        var unarranged = method.CallBase ? $"base.{method.DeclaredName}({baseCallArgs})" : UnarrangedReturn(method, core);
+        var unarranged = method.CallBase ? $"base.{method.CalledName}({baseCallArgs})" : UnarrangedReturn(method, core);
 
         var returnMethodModifier = target.IsClass ? $"{method.AccessModifier}override " : method.AccessModifier;
-        sb.AppendLine($"    {returnMethodModifier}{method.ReturnTypeFqn} {method.DeclaredName}({parameters})");
+        sb.AppendLine($"    {returnMethodModifier}{method.ReturnTypeFqn} {method.CalledName}({parameters}){method.Constraints}");
         sb.AppendLine("    {");
         sb.AppendLine($"      var __args = {argsArray};");
         if (hasOutParams)
         {
           var captureReturn = outDefaults.Length > 0 ? $"{{ {outDefaults} return default; }}" : "return default;";
-          sb.AppendLine($"      if ({core}OnCall(\"{method.Name}\", __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) {captureReturn}");
+          sb.AppendLine($"      if ({core}OnCall({method.RecordedAs}, __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) {captureReturn}");
           sb.AppendLine("      if (__matched)");
           sb.AppendLine("      {");
           // FaultReturn may be a throw (out params don't need assignment) or a return (they do).
@@ -2683,7 +2713,7 @@ namespace Assertive.Mocking.Generators
         }
         else
         {
-          sb.AppendLine($"      if ({core}OnCall(\"{method.Name}\", __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) return default;");
+          sb.AppendLine($"      if ({core}OnCall({method.RecordedAs}, __args, typeof({method.ReturnPattern}), out var __r, out var __matched)) return default;");
           sb.AppendLine("      if (__matched)");
           sb.AppendLine("      {");
           sb.AppendLine($"        if (__r is global::Assertive.Mocking.Runtime.MockFault __f) {FaultReturn(method)}");
@@ -2801,7 +2831,7 @@ namespace Assertive.Mocking.Generators
     /// <summary>The expression returned when a method is called but not arranged (the smart default).</summary>
     private static string UnarrangedReturn(MockMethod method, string core) => method.ReturnKind switch
     {
-      ReturnKind.AutoMock => $"({method.ReturnTypeFqn}){core}GetOrCreateAutoMock(\"{method.Name}\", __args, static () => new {method.DirectMockClassName}())",
+      ReturnKind.AutoMock => $"({method.ReturnTypeFqn}){core}GetOrCreateAutoMock({method.RecordedAs}, __args, static () => new {method.DirectMockClassName}())",
       ReturnKind.Task => "global::System.Threading.Tasks.Task.CompletedTask",
       ReturnKind.ValueTask => "default",
       ReturnKind.TaskOfT => $"global::System.Threading.Tasks.Task.FromResult<{method.InnerTypeFqn}>({InnerValue(method, core)})",
@@ -2857,7 +2887,7 @@ namespace Assertive.Mocking.Generators
 
     /// <summary>The completed-task result: an auto-mock child when the inner type is mockable, else default(T).</summary>
     private static string InnerValue(MockMethod method, string core) => method.InnerMockClassName is { } innerMock
-      ? $"({method.InnerTypeFqn}){core}GetOrCreateAutoMock(\"{method.Name}\", __args, static () => new {innerMock}())"
+      ? $"({method.InnerTypeFqn}){core}GetOrCreateAutoMock({method.RecordedAs}, __args, static () => new {innerMock}())"
       : $"default({method.InnerTypeFqn})";
   }
 
@@ -2993,12 +3023,15 @@ namespace Assertive.Mocking.Generators
 
   internal sealed class MatcherCall : IEquatable<MatcherCall>
   {
-    public MatcherCall(string receiverFqn, string method, string? returnTypeFqn, string? returnPattern, ImmutableArray<CallParameter> parameters,
+    public MatcherCall(string receiverFqn, string method, ImmutableArray<string> typeParameters, int methodArity, string constraints, string? returnTypeFqn, string? returnPattern, ImmutableArray<CallParameter> parameters,
       ImmutableArray<ArgMatcher> argumentKinds, ImmutableArray<ImmutableArray<ArgMatcher>> paramsElementKinds,
       int locationVersion, string locationData, string displayLocation)
     {
       ReceiverFqn = receiverFqn;
       Method = method;
+      TypeParameters = typeParameters;
+      MethodArity = methodArity;
+      Constraints = constraints;
       ReturnTypeFqn = returnTypeFqn;
       ReturnPattern = returnPattern;
       Parameters = parameters;
@@ -3011,6 +3044,11 @@ namespace Assertive.Mocking.Generators
 
     public string ReceiverFqn { get; }
     public string Method { get; }
+    /// <summary>For a generic method: the type parameters of its containing types, followed by its own.</summary>
+    public ImmutableArray<string> TypeParameters { get; }
+    /// <summary>How many of <see cref="TypeParameters"/> are the method's own.</summary>
+    public int MethodArity { get; }
+    public string Constraints { get; }
     public string? ReturnTypeFqn { get; }
     /// <summary>The return type as written in <c>typeof</c>, see <see cref="SymbolText.Pattern"/>.</summary>
     public string? ReturnPattern { get; }
@@ -3028,6 +3066,9 @@ namespace Assertive.Mocking.Generators
       if (other is null) return false;
       if (ReceiverFqn != other.ReceiverFqn) return false;
       if (Method != other.Method) return false;
+      if (!TypeParameters.SequenceEqual(other.TypeParameters)) return false;
+      if (MethodArity != other.MethodArity) return false;
+      if (Constraints != other.Constraints) return false;
       if (ReturnTypeFqn != other.ReturnTypeFqn) return false;
       if (ReturnPattern != other.ReturnPattern) return false;
       if (LocationVersion != other.LocationVersion) return false;
@@ -3151,12 +3192,14 @@ namespace Assertive.Mocking.Generators
 
   internal sealed class MockMethod : IEquatable<MockMethod>
   {
-    public MockMethod(string name, string declaredName, bool isOperator, string? returnTypeFqn, string? returnPattern, (string Type, string Name, string Mod)[] parameters,
+    public MockMethod(string name, string declaredName, ImmutableArray<string> typeParameters, string constraints, bool isOperator, string? returnTypeFqn, string? returnPattern, (string Type, string Name, string Mod)[] parameters,
       ReturnKind returnKind, string? innerTypeFqn, string? innerMockClassName, string? directMockClassName, bool callBase,
       string accessModifier, string? elementTypeFqn = null)
     {
       Name = name;
       DeclaredName = declaredName;
+      TypeParameters = typeParameters;
+      Constraints = constraints;
       IsOperator = isOperator;
       ReturnTypeFqn = returnTypeFqn;
       ReturnPattern = returnPattern;
@@ -3177,6 +3220,14 @@ namespace Assertive.Mocking.Generators
     public string Name { get; }
     /// <summary>The name as declared in C#: escaped, or e.g. <c>operator +=</c>.</summary>
     public string DeclaredName { get; }
+    public ImmutableArray<string> TypeParameters { get; }
+    /// <summary>The <c>where</c> clauses of the declaration, starting with a space, or an empty string.</summary>
+    public string Constraints { get; }
+    public bool IsGeneric => !TypeParameters.IsEmpty;
+    /// <summary>The declared name with its type parameters, which is also how the method calls its counterpart.</summary>
+    public string CalledName => IsGeneric ? $"{DeclaredName}<{string.Join(", ", TypeParameters)}>" : DeclaredName;
+    /// <summary>The arguments that identify the method to the runtime: its name, and the type arguments if it is generic.</summary>
+    public string RecordedAs => IsGeneric ? $"\"{Name}\", {MockGenerator.TypeArray(TypeParameters)}" : $"\"{Name}\"";
     public bool IsOperator { get; }
     public string? ReturnTypeFqn { get; }
     /// <summary>The return type as written in a pattern, see <see cref="SymbolText.Pattern"/>.</summary>
@@ -3203,6 +3254,8 @@ namespace Assertive.Mocking.Generators
       if (other is null) return false;
       if (Name != other.Name) return false;
       if (DeclaredName != other.DeclaredName) return false;
+      if (!TypeParameters.SequenceEqual(other.TypeParameters)) return false;
+      if (Constraints != other.Constraints) return false;
       if (IsOperator != other.IsOperator) return false;
       if (ReturnTypeFqn != other.ReturnTypeFqn) return false;
       if (ReturnPattern != other.ReturnPattern) return false;

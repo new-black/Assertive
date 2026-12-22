@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Collections.Immutable;
 using System.Linq;
 using Microsoft.CodeAnalysis;
 
@@ -12,15 +11,13 @@ namespace Assertive.Mocking.Generators
   /// </summary>
   internal static class UnsupportedMembers
   {
-    private const string GenericOrRefReturn =
-      "Assertive.Mocking: generic and ref-return methods cannot be arranged on source-generated mocks.";
-
     /// <summary>Why <paramref name="member"/> can't be mocked, or null if it can.</summary>
     public static string? Reason(ISymbol member)
     {
-      if (member is IMethodSymbol { IsGenericMethod: true })
+      // The mock implements the method for every type argument, whatever this call's are.
+      if (member is IMethodSymbol method)
       {
-        return "it is a generic method";
+        member = method.ConstructedFrom;
       }
 
       if (ReturnRefKind(member) != RefKind.None)
@@ -35,8 +32,11 @@ namespace Assertive.Mocking.Generators
         return "it has a pointer in its signature";
       }
 
-      return types.Any(t => t.IsRefLikeType) ? "it has a ref struct (such as Span<T>) in its signature" : null;
+      return types.Any(IsRefLike) ? "it has a ref struct (such as Span<T>) in its signature" : null;
     }
+
+    private static bool IsRefLike(ITypeSymbol type) =>
+      type.IsRefLikeType || type is ITypeParameterSymbol { AllowsRefLikeType: true };
 
     public static bool UsesPointers(ISymbol member) => SignatureTypes(member).Any(ContainsPointer);
 
@@ -51,34 +51,30 @@ namespace Assertive.Mocking.Generators
     /// </summary>
     public static bool NeedsDeclaration(ISymbol member, bool isWrapper) =>
       !member.IsStatic
-      && (member.IsAbstract
-          || (isWrapper && member.IsVirtual)
-          || (member is IMethodSymbol { IsGenericMethod: true } && member.ContainingType.TypeKind == TypeKind.Interface));
+      && (member.IsAbstract || (isWrapper && member.IsVirtual));
 
     /// <summary>Declares an unsupported member: it throws when used, or calls the wrapped object.</summary>
     /// <param name="isExplicit">Implement the interface member explicitly, because its name is taken.</param>
     public static string Declare(ISymbol member, bool isWrapper, bool isExplicit = false)
     {
       var isOverride = member.ContainingType.TypeKind == TypeKind.Class;
-      var forwards = isWrapper && member is not IMethodSymbol { IsGenericMethod: true };
-
       var prefix = isExplicit ? "" : SymbolText.AccessModifier(member) + (isOverride ? "override " : "");
       var type = $"{(UsesPointers(member) ? "unsafe " : "")}{RefPrefix(member)}{ReturnType(member)}";
       var qualifier = isExplicit ? SymbolText.Type(member.ContainingType) + "." : "";
 
       return member switch
       {
-        IMethodSymbol method => $"    {prefix}{type} {qualifier}{DeclareMethod(method, forwards, inheritsConstraints: isOverride || isExplicit)}",
-        IPropertySymbol property => $"    {prefix}{type} {qualifier}{DeclareProperty(property, forwards)}",
+        IMethodSymbol method => $"    {prefix}{type} {qualifier}{DeclareMethod(method, isWrapper, inheritsConstraints: isOverride || isExplicit)}",
+        IPropertySymbol property => $"    {prefix}{type} {qualifier}{DeclareProperty(property, isWrapper)}",
         _ => "",
       };
     }
 
     private static string DeclareMethod(IMethodSymbol method, bool forwards, bool inheritsConstraints)
     {
-      var typeParameters = method.IsGenericMethod ? $"<{string.Join(", ", method.TypeParameters.Select(tp => tp.Name))}>" : "";
+      var typeParameters = SymbolText.TypeParameterList(method);
       var signature = $"{SymbolText.DeclaredName(method)}{typeParameters}({SymbolText.ParameterList(method.Parameters)})" +
-        Constraints(method.TypeParameters, inheritsConstraints);
+        SymbolText.Constraints(method.TypeParameters, inheritsConstraints);
 
       if (forwards && SymbolText.IsInstanceOperator(method))
       {
@@ -87,7 +83,7 @@ namespace Assertive.Mocking.Generators
 
       if (forwards)
       {
-        return $"{signature} {Forward(method, $"{SymbolText.Identifier(method.Name)}({SymbolText.ArgumentList(method.Parameters)})", method.ReturnsVoid)}";
+        return $"{signature} {Forward(method, $"{SymbolText.Identifier(method.Name)}{typeParameters}({SymbolText.ArgumentList(method.Parameters)})", method.ReturnsVoid)}";
       }
 
       // Assign out params before throwing to satisfy definite-assignment.
@@ -137,47 +133,11 @@ namespace Assertive.Mocking.Generators
 
     private static string Throw(ISymbol member)
     {
-      var message = member is IMethodSymbol { IsGenericMethod: true } || ReturnRefKind(member) != RefKind.None
-        ? GenericOrRefReturn
+      var message = ReturnRefKind(member) != RefKind.None
+        ? "Assertive.Mocking: ref-return methods cannot be arranged on source-generated mocks."
         : $"Assertive.Mocking: {member.ContainingType.Name}.{(member is IPropertySymbol { IsIndexer: true } ? "this[]" : member.Name)} cannot be mocked: {Reason(member)}.";
 
       return $"{ClearMatchers} throw new global::System.NotSupportedException(\"{message}\");";
-    }
-
-    private static string Constraints(ImmutableArray<ITypeParameterSymbol> typeParameters, bool inherited)
-    {
-      var result = "";
-
-      foreach (var typeParameter in typeParameters)
-      {
-        var constraints = new List<string>();
-
-        if (typeParameter.HasReferenceTypeConstraint) constraints.Add("class");
-
-        if (inherited)
-        {
-          // An override inherits its constraints and may only repeat these two, which it needs
-          // for `T?` to keep its meaning.
-          if (typeParameter.HasValueTypeConstraint) constraints.Add("struct");
-        }
-        else
-        {
-          // `unmanaged` implies `struct` and excludes it.
-          if (typeParameter.HasUnmanagedTypeConstraint) constraints.Add("unmanaged");
-          else if (typeParameter.HasValueTypeConstraint) constraints.Add("struct");
-          if (typeParameter.HasNotNullConstraint) constraints.Add("notnull");
-          constraints.AddRange(typeParameter.ConstraintTypes.Select(SymbolText.Type));
-          if (typeParameter.HasConstructorConstraint) constraints.Add("new()");
-          if (typeParameter.AllowsRefLikeType) constraints.Add("allows ref struct");
-        }
-
-        if (constraints.Count > 0)
-        {
-          result += $" where {typeParameter.Name} : {string.Join(", ", constraints)}";
-        }
-      }
-
-      return result;
     }
 
     private static RefKind ReturnRefKind(ISymbol member) => member switch

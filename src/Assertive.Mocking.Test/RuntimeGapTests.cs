@@ -156,16 +156,6 @@ public class RuntimeGapTests
   }
 
   [Fact]
-  public void Interface_generic_method_throws_NotSupportedException()
-  {
-    var generic = A<IGenericMethod>();
-
-    var ex = Record.Exception(() => generic.Foo<int>());
-
-    Assert(() => ex is NotSupportedException);
-  }
-
-  [Fact]
   public void Matcher_setup_compares_exact_args_structurally()
   {
     var svc = A<IMixedMatcherService>();
@@ -493,10 +483,4 @@ public class RuntimeGapTests
       Sum = a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8;
     }
   }
-
-  public interface IGenericMethod
-  {
-    T Foo<T>();
-  }
 }
-

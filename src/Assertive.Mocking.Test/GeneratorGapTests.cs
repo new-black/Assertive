@@ -20,7 +20,7 @@ class Test { void M() { var m = A<IInParam>(); } }
   }
 
   [Fact]
-  public void Interface_generic_method_emits_NotSupported_stub()
+  public void Interface_generic_method_is_mocked()
   {
     var source = @"
 using Assertive.Mocking;
@@ -30,7 +30,9 @@ class Test { void M() { var m = A<IGenericMethod>(); } }
 ";
     var output = RunGenerator(source);
     Assert(() => output.Contains("T Foo<T>()"));
-    Assert(() => output.Contains("NotSupportedException"));
+    Assert(() => !output.Contains("NotSupportedException"));
+
+    CompileGeneratedSource(source);
   }
 
   [Fact]
@@ -44,7 +46,7 @@ class Test { void M() { var m = A<GenericAbstract>(); } }
 ";
     var output = RunGenerator(source);
     Assert(() => output.Contains("public override T Foo<T>()"));
-    Assert(() => output.Contains("NotSupportedException"));
+    Assert(() => !output.Contains("NotSupportedException"));
 
     CompileGeneratedSource(source);
   }

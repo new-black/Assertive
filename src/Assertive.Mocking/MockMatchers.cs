@@ -32,9 +32,8 @@ namespace Assertive.Mocking
     // clear them on Reset.
     private static readonly AsyncLocal<List<ICaptureSink>?> _dequeuedSinks = new();
 
-    // Set by any matcher helper so a context that never gets an interceptor (e.g. InOrder, generic
-    // methods) can detect that a matcher was written and fail loudly instead of silently comparing
-    // default(T). Cleared only by ClearMatchers (not by ClearPendingMatchers).
+    // Set by any matcher helper so a context that never gets an interceptor (e.g. InOrder) can
+    // detect that a matcher was written and fail loudly instead of silently comparing default(T). Cleared only by ClearMatchers (not by ClearPendingMatchers).
     private static readonly AsyncLocal<bool> _matcherUsed = new();
 
     internal static bool MatcherWasUsed => _matcherUsed.Value;

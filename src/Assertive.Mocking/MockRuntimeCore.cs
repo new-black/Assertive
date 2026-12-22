@@ -38,9 +38,42 @@ namespace Assertive.Mocking.Runtime
     public object?[] OutValues { get; }
   }
 
+  /// <summary>
+  /// Identifies a mocked member. Calls to a generic method are told apart by their type arguments:
+  /// <c>Create&lt;Order&gt;</c> and <c>Create&lt;Invoice&gt;</c> are arranged and verified separately.
+  /// </summary>
+  internal readonly struct MemberKey : IEquatable<MemberKey>
+  {
+    private readonly string _name;
+    private readonly Type[] _typeArguments;
+
+    public MemberKey(string name, Type[] typeArguments)
+    {
+      _name = name;
+      _typeArguments = typeArguments;
+    }
+
+    public static implicit operator MemberKey(string name) => new MemberKey(name, Type.EmptyTypes);
+
+    public bool Equals(MemberKey other) => _name == other._name && _typeArguments.AsSpan().SequenceEqual(other._typeArguments);
+    public override bool Equals(object? obj) => obj is MemberKey other && Equals(other);
+    public override int GetHashCode() => _name.GetHashCode();
+    public static bool operator ==(MemberKey left, MemberKey right) => left.Equals(right);
+    public static bool operator !=(MemberKey left, MemberKey right) => !left.Equals(right);
+
+    public override string ToString() => _typeArguments.Length == 0
+      ? _name
+      : $"{_name}<{string.Join(", ", _typeArguments.Select(MockBase.NameOf))}>";
+  }
+
   /// <summary>One recorded (or captured) call against a mock: the method name and argument values.</summary>
   public sealed record MockInvocation(string Method, object?[] Arguments)
   {
+    /// <summary>The type arguments of a call to a generic method, otherwise empty.</summary>
+    public Type[] TypeArguments { get; internal init; } = Type.EmptyTypes;
+
+    internal MemberKey Member => new MemberKey(Method, TypeArguments);
+
     public string Format()
     {
       if (Method.StartsWith("get_", StringComparison.Ordinal))
@@ -57,7 +90,7 @@ namespace Assertive.Mocking.Runtime
           ? $"{prop} = {FormatArg(Arguments[0])}"
           : $"[{string.Join(", ", Arguments.Take(Arguments.Length - 1).Select(FormatArg))}] = {FormatArg(Arguments[Arguments.Length - 1])}";
       }
-      return $"{Method}({string.Join(", ", Arguments.Select(FormatArg))})";
+      return $"{Member}({string.Join(", ", Arguments.Select(FormatArg))})";
     }
 
     private static string FormatArg(object? arg) => GeneratedAssert.SerializeValue(arg);
@@ -96,11 +129,11 @@ namespace Assertive.Mocking.Runtime
 
     private readonly List<MockInvocation> _calls = new();
 
-    // A setup is (method name, argument matcher, behavior). The matcher decides whether a call
+    // A setup is (member, argument matcher, behavior). The matcher decides whether a call
     // matches — exact-args setups use value equality, method-group setups (Any) use `_ => true`.
     // A behavior is a function of the call arguments that yields the return value, throws, or
     // runs a side effect — so void (Throws/Does) and value (Returns/Throws/Does) share one path.
-    private readonly List<(string Method, Func<object?[], bool> Match, Func<object?[], object?> Behavior)> _setups = new();
+    private readonly List<(MemberKey Member, Func<object?[], bool> Match, Func<object?[], object?> Behavior)> _setups = new();
 
     /// <summary>
     /// True while this mock is being arranged (any arrange scope for it is active) or captured via
@@ -179,7 +212,8 @@ namespace Assertive.Mocking.Runtime
     private sealed class PendingCapture
     {
       public MockInvocation? Call;
-      public (string Method, Func<object?[], bool> Match)? Match;
+      /// <summary>Set when the arguments of <see cref="Call"/> are described by matchers.</summary>
+      public Func<object?[], bool>? Match;
       /// <summary>What the called member returns, when known.</summary>
       public Type? ReturnType;
     }
@@ -198,7 +232,7 @@ namespace Assertive.Mocking.Runtime
     /// <summary>The pending call captured for this mock in the current async context, if any.</summary>
     internal MockInvocation? CapturedCall => Pending.Call;
 
-    private void SetCapture(MockInvocation call, (string Method, Func<object?[], bool> Match)? match, Type? returnType = null)
+    private void SetCapture(MockInvocation call, Func<object?[], bool>? match, Type? returnType = null)
     {
       var current = _pendingCaptures.Value;
       var next = current is null
@@ -256,7 +290,7 @@ namespace Assertive.Mocking.Runtime
       Mock.ClearMatchers();
     }
 
-    internal static (MockBase Mock, MockInvocation Call, (string Method, Func<object?[], bool> Match)? MatchSpec) EndGlobalCapture()
+    internal static (MockBase Mock, MockInvocation Call, Func<object?[], bool>? Match) EndGlobalCapture()
     {
       _globalCapturing.Value = false;
       var mock = _globalCapturingResult.Value
@@ -283,6 +317,10 @@ namespace Assertive.Mocking.Runtime
 
     /// <inheritdoc cref="CaptureMatchers(string, Func{object, bool}[], Type[], object?[])"/>
     public void CaptureMatchers(string method, Func<object, bool>[] matchers, Type[] parameterTypes, object?[] displayArguments, Type? returnType)
+      => CaptureMatchers(method, matchers, parameterTypes, displayArguments, returnType, Type.EmptyTypes);
+
+    /// <inheritdoc cref="CaptureMatchers(string, Func{object, bool}[], Type[], object?[])"/>
+    public void CaptureMatchers(string method, Func<object, bool>[] matchers, Type[] parameterTypes, object?[] displayArguments, Type? returnType, Type[] typeArguments)
     {
       if (Mock.TakeDequeuedSinks() is { } sinks)
       {
@@ -292,7 +330,7 @@ namespace Assertive.Mocking.Runtime
         }
       }
 
-      SetCapture(new MockInvocation(method, displayArguments), (method, args =>
+      SetCapture(new MockInvocation(method, displayArguments) { TypeArguments = typeArguments }, args =>
       {
         if (args.Length != matchers.Length || !ParameterTypesMatch(parameterTypes, args))
         {
@@ -308,7 +346,7 @@ namespace Assertive.Mocking.Runtime
         }
 
         return true;
-      }), returnType);
+      }, returnType);
 
       // Matcher-bearing calls go through the interceptor and never reach OnCall, so we must
       // record the global capture result here as well.
@@ -424,10 +462,10 @@ namespace Assertive.Mocking.Runtime
       // (e.g. an extension member), it must not be attached to this call again.
       mock.ClearCapture();
 
-      if (pending.Match is { } spec)
+      if (pending.Match is { } match)
       {
         // Matcher-bearing calls go through the interceptor (not OnCall), so nothing is in _calls.
-        return (mock, pending.Call!, spec.Match, pending.ReturnType);
+        return (mock, pending.Call!, match, pending.ReturnType);
       }
 
       if (pending.Call is { } captured)
@@ -436,7 +474,7 @@ namespace Assertive.Mocking.Runtime
         // Non-matcher standalone arrange: OnCall recorded this call in _calls, remove it so arrange
         // calls don't appear in verification.
         if (isStandalone)
-          mock.RemoveLastCall(captured.Method, args);
+          mock.RemoveLastCall(captured);
         return (mock, captured, a => ArgumentsEqual(args, a), pending.ReturnType);
       }
 
@@ -451,7 +489,7 @@ namespace Assertive.Mocking.Runtime
     public static void AttachConditionalBehaviorToLastArrangedCall(Func<object?[], object?> behavior, Func<bool> condition)
     {
       var (mock, call, argMatch, _) = ResolveArrangeTarget();
-      mock.AddSetup(call.Method, args => argMatch(args) && condition(), behavior);
+      mock.AddSetup(call.Member, args => argMatch(args) && condition(), behavior);
     }
 
     /// <summary>
@@ -462,7 +500,7 @@ namespace Assertive.Mocking.Runtime
     public static void AttachBehaviorToLastArrangedCall(Func<object?[], object?> behavior)
     {
       var (mock, call, argMatch, _) = ResolveArrangeTarget();
-      mock.AddSetup(call.Method, argMatch, behavior);
+      mock.AddSetup(call.Member, argMatch, behavior);
     }
 
     /// <summary>
@@ -476,7 +514,7 @@ namespace Assertive.Mocking.Runtime
       var (mock, call, argMatch, returnType) = ResolveArrangeTarget();
 
       mock.AddSetup(
-        call.Method,
+        call.Member,
         condition is null ? argMatch : args => argMatch(args) && condition(),
         CheckResult(behavior, resultType, call, returnType));
     }
@@ -522,7 +560,7 @@ namespace Assertive.Mocking.Runtime
         $"Assertive.Mocking: a result of type {NameOf(resultType)} was arranged for {call.Format()}, which returns {NameOf(returnType)}. " +
         "To arrange an extension member, arrange the mock member that it calls instead.");
 
-    private static string NameOf(Type type) => type.IsGenericType
+    internal static string NameOf(Type type) => type.IsGenericType
       ? $"{type.Name.Split('`')[0]}<{string.Join(", ", type.GetGenericArguments().Select(NameOf))}>"
       : type.Name;
 
@@ -548,18 +586,15 @@ namespace Assertive.Mocking.Runtime
       }
 
       // Prefer a matcher (from a matcher interceptor); fall back to exact-argument equality.
-      var spec = pending.Match;
-      var hasMatcher = spec is not null;
-      var match = spec is { } matcherSpec
-        ? matcherSpec.Match
-        : new Func<object?[], bool>(args => ArgumentsEqual(call.Arguments, args));
+      var hasMatcher = pending.Match is not null;
+      var match = pending.Match ?? (args => ArgumentsEqual(call.Arguments, args));
 
       pending.Match = null;
 
       // Non-matcher standalone When recorded the probe call through OnCall; remove it so the
       // arrangement itself doesn't appear as a received call.
       if (isStandalone && !hasMatcher)
-        mock.RemoveLastCall(call.Method, call.Arguments);
+        mock.RemoveLastCall(call);
 
       return (mock, call, match);
     }
@@ -600,7 +635,7 @@ namespace Assertive.Mocking.Runtime
     {
       lock (_lock)
       {
-        _setups.Add((expected.Method, args => ArgumentsEqual(expected.Arguments, args), behavior));
+        _setups.Add((expected.Member, args => ArgumentsEqual(expected.Arguments, args), behavior));
       }
     }
 
@@ -611,6 +646,9 @@ namespace Assertive.Mocking.Runtime
     /// so arrangements on overloaded methods don't cross-match.
     /// </summary>
     public void AddSetup(string method, Func<object?[], bool> match, Func<object?[], object?> behavior, Type[]? parameterTypes = null)
+      => AddSetup((MemberKey)method, match, behavior, parameterTypes);
+
+    internal void AddSetup(MemberKey member, Func<object?[], bool> match, Func<object?[], object?> behavior, Type[]? parameterTypes = null)
     {
       var effectiveMatch = parameterTypes is null
         ? match
@@ -618,7 +656,7 @@ namespace Assertive.Mocking.Runtime
 
       lock (_lock)
       {
-        _setups.Add((method, effectiveMatch, behavior));
+        _setups.Add((member, effectiveMatch, behavior));
       }
     }
 
@@ -662,6 +700,10 @@ namespace Assertive.Mocking.Runtime
     /// <paramref name="returnType"/> is what the member returns, to check an arranged result against.
     /// </summary>
     public bool OnCall(string method, object?[] arguments, Type? returnType, out object? configuredReturn, out bool matched)
+      => OnCall(method, Type.EmptyTypes, arguments, returnType, out configuredReturn, out matched);
+
+    /// <summary>As above, for a generic method that is called with <paramref name="typeArguments"/>.</summary>
+    public bool OnCall(string method, Type[] typeArguments, object?[] arguments, Type? returnType, out object? configuredReturn, out bool matched)
     {
       // NOTE: do NOT clear pending matchers here. OnCall also runs for plain calls nested inside the
       // arguments of an outer intercepted arrangement, e.g.
@@ -669,13 +711,14 @@ namespace Assertive.Mocking.Runtime
       // `other.Count()` reaches OnCall while the predicate queued by `Any` still belongs to the outer
       // interceptor, which runs after the arguments. Clearing here would strand that predicate.
       // The non-intercepted paths that genuinely own a matcher (non-mock interceptor fallthrough,
-      // generic/ref-return stubs) clear it explicitly; matchers on ref/out or named-argument calls
+      // ref-return stubs) clear it explicitly; matchers on ref/out or named-argument calls
       // are already reported as unsupported by MOCK003/MOCK004.
+      var call = new MockInvocation(method, arguments) { TypeArguments = typeArguments };
+
       if (Capturing)
       {
-        var captured = new MockInvocation(method, arguments);
-        SetCapture(captured, null, returnType);   // an exact (non-matcher) capture
-        _sequenceCapture.Value?.Add(captured);
+        SetCapture(call, null, returnType);   // an exact (non-matcher) capture
+        _sequenceCapture.Value?.Add(call);
         configuredReturn = null;
         matched = false;
         return true;
@@ -689,7 +732,7 @@ namespace Assertive.Mocking.Runtime
             "Assertive.Mocking: Received() / DidNotReceive() lambdas must invoke a single mock method.");
         }
 
-        SetCapture(new MockInvocation(method, arguments), null, returnType);
+        SetCapture(call, null, returnType);
         _globalCapturingResult.Value = this;
         configuredReturn = null;
         matched = false;
@@ -697,7 +740,7 @@ namespace Assertive.Mocking.Runtime
       }
 
       // Standalone arrange: record this call so a subsequent Returns/Throws/Does can attach to it.
-      SetCapture(new MockInvocation(method, arguments), null, returnType);
+      SetCapture(call, null, returnType);
       _standaloneArrangeMock.Value = this;
 
       lock (_lock)
@@ -706,11 +749,11 @@ namespace Assertive.Mocking.Runtime
         // broad one (e.g. Any(...) first, then an exact-args override).
         for (var i = _setups.Count - 1; i >= 0; i--)
         {
-          var (setupMethod, match, behavior) = _setups[i];
+          var (member, match, behavior) = _setups[i];
 
-          if (setupMethod == method && match(arguments))
+          if (member == call.Member && match(arguments))
           {
-            _calls.Add(new MockInvocation(method, arguments));
+            _calls.Add(call);
             // The behavior may return a value, throw, or run a side effect. For void methods the
             // generated member ignores the return; a throwing behavior still propagates.
             configuredReturn = behavior(arguments);
@@ -726,7 +769,7 @@ namespace Assertive.Mocking.Runtime
         {
           var arranged = _setups.Count == 0
             ? "(no arrangements)"
-            : string.Join(", ", _setups.Select(s => s.Method).Distinct());
+            : string.Join(", ", _setups.Select(s => s.Member).Distinct());
 
           // Property getters/setters and indexers cannot be intercepted at the call site (Roslyn
           // interceptors only cover invocations), so the fluent standalone `mock.Prop.Returns(v)`
@@ -739,11 +782,11 @@ namespace Assertive.Mocking.Runtime
             : string.Empty;
 
           throw new StrictMockException(
-            $"Strict mock of {InterfaceName()}: {new MockInvocation(method, arguments).Format()} was called, " +
+            $"Strict mock of {InterfaceName()}: {call.Format()} was called, " +
             $"but no matching arrangement was set up.{Environment.NewLine}Arranged: {arranged}{arrangeHint}");
         }
 
-        _calls.Add(new MockInvocation(method, arguments));
+        _calls.Add(call);
         configuredReturn = null;
         matched = false;
         return false;
@@ -763,22 +806,32 @@ namespace Assertive.Mocking.Runtime
     /// identity holds. Each call site/argument combination gets its own child (recursive auto-mock).
     /// </summary>
     public object GetOrCreateAutoMock(string method, object?[] arguments, Func<object> factory)
+      => GetOrCreateAutoMock(method, Type.EmptyTypes, arguments, factory);
+
+    /// <inheritdoc cref="GetOrCreateAutoMock(string, object?[], Func{object})"/>
+    public object GetOrCreateAutoMock(string method, Type[] typeArguments, object?[] arguments, Func<object> factory)
     {
+      var requested = new MockInvocation(method, arguments) { TypeArguments = typeArguments };
+
       lock (_lock)
       {
         foreach (var (call, mock) in _autoMocks)
         {
-          if (call.Method == method && ArgumentsEqual(call.Arguments, arguments))
+          if (IsSameCall(call, requested))
           {
             return mock;
           }
         }
 
         var created = factory();
-        _autoMocks.Add((new MockInvocation(method, arguments), created));
+        _autoMocks.Add((requested, created));
         return created;
       }
     }
+
+    /// <summary>Whether both are calls to the same member with equal arguments.</summary>
+    internal static bool IsSameCall(MockInvocation a, MockInvocation b) =>
+      a.Member == b.Member && ArgumentsEqual(a.Arguments, b.Arguments);
 
     private static bool ArgumentsEqual(object?[] a, object?[] b)
     {
@@ -859,14 +912,14 @@ namespace Assertive.Mocking.Runtime
       }
     }
 
-    /// <summary>Removes the most recent call matching the given method and arguments from the call history.</summary>
-    internal void RemoveLastCall(string method, object?[] args)
+    /// <summary>Removes the most recent call that is the same as <paramref name="call"/> from the call history.</summary>
+    internal void RemoveLastCall(MockInvocation call)
     {
       lock (_lock)
       {
         for (var i = _calls.Count - 1; i >= 0; i--)
         {
-          if (_calls[i].Method == method && ArgumentsEqual(_calls[i].Arguments, args))
+          if (IsSameCall(_calls[i], call))
           {
             _calls.RemoveAt(i);
             return;
@@ -946,9 +999,9 @@ namespace Assertive.Mocking.Runtime
     {
       lock (_lock)
       {
-        foreach (var (method, match, _) in _setups)
+        foreach (var (member, match, _) in _setups)
         {
-          if (method == call.Method && match(call.Arguments))
+          if (member == call.Member && match(call.Arguments))
           {
             return true;
           }
