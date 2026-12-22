@@ -1,7 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
-    <LangVersion>14</LangVersion>
+    <TargetFrameworks>net8.0;net11.0</TargetFrameworks>
+    <LangVersion>15</LangVersion>
+    <!-- Mocks of members with pointers are declared unsafe. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
@@ -9,8 +11,15 @@
     <InterceptorsPreviewNamespaces>$(InterceptorsPreviewNamespaces);Assertive.Mocking.Generated</InterceptorsPreviewNamespaces>
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
   </PropertyGroup>
+  <!-- Unions and `allows ref struct` need runtime support, closed classes the newer compiler. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+    <Compile Remove="**/*.Net11.cs" />
+  </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
+    <!-- Tests that run the generator themselves do so on the oldest compiler it supports, and on
+         the one that comes with the SDK in global.json. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" Condition="'$(TargetFramework)' == 'net8.0'" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" Condition="'$(TargetFramework)' == 'net11.0'" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.0.0" />

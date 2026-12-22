@@ -13,13 +13,16 @@ namespace Assertive.Mocking
   {
     private readonly struct MatcherEntry
     {
-      public MatcherEntry(Func<object, bool> predicate, ICaptureSink? sink)
+      public MatcherEntry(Func<object, bool> predicate, Func<object?, bool> accepts, ICaptureSink? sink)
       {
         Predicate = predicate;
+        Accepts = accepts;
         Sink = sink;
       }
 
       public Func<object, bool> Predicate { get; }
+      /// <summary>Whether <see cref="Predicate"/> can be called with a value, going by its type.</summary>
+      public Func<object?, bool> Accepts { get; }
       public ICaptureSink? Sink { get; }
     }
 
@@ -105,7 +108,7 @@ namespace Assertive.Mocking
     public static T Any<T>(Func<T, bool> predicate)
     {
       _matcherUsed.Value = true;
-      (_predicates.Value ??= new Queue<MatcherEntry>()).Enqueue(new MatcherEntry(o => predicate((T)o), null));
+      (_predicates.Value ??= new Queue<MatcherEntry>()).Enqueue(new MatcherEntry(o => predicate((T)o), IsA<T>, null));
       return default!;
     }
 
@@ -118,9 +121,11 @@ namespace Assertive.Mocking
     {
       _matcherUsed.Value = true;
       (_predicates.Value ??= new Queue<MatcherEntry>()).Enqueue(
-        new MatcherEntry(o => { capture.Record((T)o!); return true; }, capture));
+        new MatcherEntry(o => { capture.Record((T)o!); return true; }, IsA<T>, capture));
       return default!;
     }
+
+    private static bool IsA<T>(object? value) => value is T || (value is null && default(T) is null);
 
     /// <summary>Matches when the argument is not null.</summary>
     public static T IsNotNull<T>() where T : class => Any<T>(x => x != null);
@@ -148,7 +153,27 @@ namespace Assertive.Mocking
 
     /// <summary>Dequeues the next predicate matcher (called by generated interceptors, in argument order).</summary>
     [EditorBrowsable(EditorBrowsableState.Never)]
-    public static Func<object, bool> DequeueMatcher()
+    public static Func<object, bool> DequeueMatcher() => Dequeue().Predicate;
+
+    /// <summary>
+    /// Dequeues a predicate that takes a narrower type than the parameter has, such as
+    /// <c>Any&lt;Cat&gt;(c =&gt; ...)</c> for an <c>IPet</c>: arguments of another type don't match.
+    /// </summary>
+    /// <param name="caseValue">Set when the parameter is a union: reads the case value to look at.</param>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static Func<object, bool> DequeueNarrowerMatcher(Func<object, object?>? caseValue = null)
+    {
+      var entry = Dequeue();
+
+      if (caseValue is not null)
+      {
+        return argument => caseValue(argument) is { } value && entry.Accepts(value) && entry.Predicate(value);
+      }
+
+      return argument => entry.Accepts(argument) && entry.Predicate(argument);
+    }
+
+    private static MatcherEntry Dequeue()
     {
       if (_predicates.Value is not { Count: > 0 } queue)
       {
@@ -161,7 +186,7 @@ namespace Assertive.Mocking
         (_dequeuedSinks.Value ??= new List<ICaptureSink>()).Add(entry.Sink);
       }
 
-      return entry.Predicate;
+      return entry;
     }
   }
 }
