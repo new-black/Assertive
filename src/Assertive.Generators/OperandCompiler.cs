@@ -4,6 +4,7 @@ using System.Threading;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 
 namespace Assertive.Generators
 {
@@ -53,6 +54,14 @@ namespace Assertive.Generators
         return null;
       }
 
+      // Type names are operands syntactically only (`Helper` in `Helper.Run(...)`, `Cat` in
+      // `obj is not Cat`), and by-ref-like, pointer and void results can't be boxed.
+      if (_model.GetSymbolInfo(operand, _ct).Symbol is INamespaceOrTypeSymbol
+          || _model.GetTypeInfo(operand, _ct).Type is { } operandType && !IsBoxable(operandType))
+      {
+        return null;
+      }
+
       var typed = CompileTyped(operand, bindings, designationRenames);
 
       if (typed != null)
@@ -70,6 +79,64 @@ namespace Assertive.Generators
 
       return reflective;
     }
+
+    private static bool IsBoxable(ITypeSymbol type)
+      => !type.IsRefLikeType
+         && type is not (IPointerTypeSymbol or IFunctionPointerTypeSymbol)
+         && type.SpecialType != SpecialType.System_Void;
+
+    /// <summary>
+    /// Compiles the subject of a pattern that is taken apart into member reads and
+    /// sub-pattern checks, which bind against its static type: reflectively read values are
+    /// cast back to it, and the result can be followed by a member access.
+    /// </summary>
+    public string? CompilePatternSubject(ExpressionSyntax subject, IReadOnlyDictionary<string, CallSiteAnalyzer.LambdaBinding>? bindings)
+    {
+      if (CompileTyped(subject, bindings) is { } typed)
+      {
+        return subject is SimpleNameSyntax or MemberAccessExpressionSyntax or InvocationExpressionSyntax
+            or ElementAccessExpressionSyntax or ParenthesizedExpressionSyntax
+          ? typed
+          : $"({typed})";
+      }
+
+      return _model.GetTypeInfo(subject, _ct).Type is { } type
+             && CallSiteAnalyzer.IsUsableType(type, _compilation)
+             && Compile(subject, bindings) is { } reflective
+        ? $"(({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})({reflective}))"
+        : null;
+    }
+
+    /// <summary>
+    /// Compiles the constant of a constant or relational pattern so that it is still a
+    /// constant expression. Constants the generated file can't refer to are inlined.
+    /// </summary>
+    public string? CompilePatternConstant(ExpressionSyntax constant, IReadOnlyDictionary<string, CallSiteAnalyzer.LambdaBinding>? bindings)
+    {
+      // `not Cat` parses as a constant pattern but checks the type.
+      if (_model.GetSymbolInfo(constant, _ct).Symbol is INamespaceOrTypeSymbol)
+      {
+        return null;
+      }
+
+      if (CompileTyped(constant, bindings) is { } typed)
+      {
+        return typed;
+      }
+
+      if (_model.GetConstantValue(constant, _ct) is not { HasValue: true, Value: { } value }
+          || value is double or float or decimal
+          || _model.GetTypeInfo(constant, _ct).Type is not { } type
+          || !CallSiteAnalyzer.IsUsableType(type, _compilation))
+      {
+        return null;
+      }
+
+      return $"(({type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)})({SymbolDisplay.FormatPrimitive(value, quoteStrings: true, useHexadecimalNumbers: false)}))";
+    }
+
+    /// <summary>The static type of the value a pattern is applied to.</summary>
+    public ITypeSymbol? PatternInputType(PatternSyntax pattern) => _model.GetTypeInfo(pattern, _ct).Type;
 
     private string? CompileTyped(ExpressionSyntax operand, IReadOnlyDictionary<string, CallSiteAnalyzer.LambdaBinding>? bindings = null,
       IReadOnlyDictionary<string, string>? designationRenames = null)
@@ -118,6 +185,8 @@ namespace Assertive.Generators
           case ThisExpressionSyntax:
           case BaseExpressionSyntax:
           case QueryExpressionSyntax:
+          // The `field` keyword names a compiler-generated member: reflective only.
+          case FieldExpressionSyntax:
             return false;
 
           case AwaitExpressionSyntax awaitExpression:
@@ -205,15 +274,28 @@ namespace Assertive.Generators
 
             continue;
 
-          // Extension-block members in positions with no static-call rewrite (`x?.Prop`,
-          // user-defined extension operators, property patterns) don't bind in the
-          // generated file, which can't import their namespace.
+          // Members in positions with no static-call rewrite (`x?.Prop`, `x?[0]`,
+          // `new() { [0] = ... }`, operators): extension-block members don't bind in the
+          // generated file, which can't import their namespace, nor do private ones.
           case MemberBindingExpressionSyntax:
+          case ElementBindingExpressionSyntax:
+          case ImplicitElementAccessSyntax:
           case BinaryExpressionSyntax:
           case PrefixUnaryExpressionSyntax:
           case PostfixUnaryExpressionSyntax:
-          case AssignmentExpressionSyntax:
-            if (ExtensionMembers.IsBlockMember(_model.GetSymbolInfo(node, _ct).Symbol))
+            if (_model.GetSymbolInfo(node, _ct).Symbol is { } boundSymbol
+                && (!IsAccessibleMember(boundSymbol) || ExtensionMembers.IsBlockMember(boundSymbol)))
+            {
+              return false;
+            }
+
+            continue;
+
+          case AssignmentExpressionSyntax assignment:
+            if (ExtensionMembers.IsBlockMember(_model.GetSymbolInfo(assignment, _ct).Symbol)
+                || (assignment.IsKind(SyntaxKind.SimpleAssignmentExpression)
+                    && assignment.Left is TupleExpressionSyntax or DeclarationExpressionSyntax
+                    && UsesExtensionDeconstruct(_model.GetDeconstructionInfo(assignment))))
             {
               return false;
             }
@@ -222,7 +304,38 @@ namespace Assertive.Generators
 
           case SubpatternSyntax { ExpressionColon: { } patternMember }:
             if (patternMember.Expression.DescendantNodesAndSelf().OfType<SimpleNameSyntax>()
-                .Any(n => ExtensionMembers.IsBlockMember(_model.GetSymbolInfo(n, _ct).Symbol)))
+                .Any(n => _model.GetSymbolInfo(n, _ct).Symbol is { } patternSymbol
+                          && (!IsAccessibleMember(patternSymbol) || ExtensionMembers.IsBlockMember(patternSymbol))))
+            {
+              return false;
+            }
+
+            continue;
+
+          // Methods the language calls implicitly are found by name, so extension methods
+          // among them are out of reach as well.
+          case RecursivePatternSyntax { PositionalPatternClause: not null } positional:
+            if (_model.GetOperation(positional, _ct) is IRecursivePatternOperation { DeconstructSymbol: IMethodSymbol deconstruct }
+                && ExtensionMembers.IsExtension(deconstruct))
+            {
+              return false;
+            }
+
+            continue;
+
+          case CommonForEachStatementSyntax forEach:
+            if (ExtensionMembers.IsExtension(_model.GetForEachStatementInfo(forEach).GetEnumeratorMethod)
+                || (forEach is ForEachVariableStatementSyntax forEachVariable
+                    && UsesExtensionDeconstruct(_model.GetDeconstructionInfo(forEachVariable))))
+            {
+              return false;
+            }
+
+            continue;
+
+          case InitializerExpressionSyntax initializer when initializer.IsKind(SyntaxKind.CollectionInitializerExpression):
+            if (initializer.Expressions.Any(e =>
+                  ExtensionMembers.IsExtension(_model.GetCollectionInitializerSymbolInfo(e, _ct).Symbol as IMethodSymbol)))
             {
               return false;
             }
@@ -263,7 +376,8 @@ namespace Assertive.Generators
           case CollectionExpressionSyntax collection:
           {
             var convertedType = _model.GetTypeInfo(collection, _ct).ConvertedType;
-            if (convertedType == null || !CallSiteAnalyzer.IsUsableType(convertedType, _compilation))
+            if (convertedType == null || !CallSiteAnalyzer.IsUsableType(convertedType, _compilation)
+                || AddsThroughExtension(convertedType))
             {
               return false;
             }
@@ -283,6 +397,11 @@ namespace Assertive.Generators
         }
 
         var symbol = _model.GetSymbolInfo(name, _ct).Symbol;
+
+        if (IsVarKeyword(name, symbol))
+        {
+          continue;
+        }
 
         switch (symbol)
         {
@@ -321,7 +440,7 @@ namespace Assertive.Generators
             // Pattern-variable binding from a prior &&-chain conjunct: the TypedRenderRewriter
             // replaces this name with the pre-declared outer variable.
             if (bindings != null && bindings.TryGetValue(local.Name, out var pvBinding)
-                && pvBinding.TypedReplacement != null)
+                && pvBinding.TypedReplacement != null && !IsWriteTarget(name))
             {
               continue;
             }
@@ -356,7 +475,7 @@ namespace Assertive.Generators
             if (IsDeclaredWithin(param, _body))
             {
               if (bindings != null && bindings.TryGetValue(param.Name, out var binding)
-                  && binding.TypedReplacement != null)
+                  && binding.TypedReplacement != null && !IsWriteTarget(name))
               {
                 continue;
               }
@@ -462,6 +581,39 @@ namespace Assertive.Generators
                : form.Parameters[0].RefKind is RefKind.None or RefKind.In);
     }
 
+    private static bool IsVarKeyword(SimpleNameSyntax name, ISymbol? symbol)
+      => name is IdentifierNameSyntax { IsVar: true } && symbol is null or ITypeSymbol { Name: not "var" };
+
+    private static bool UsesExtensionDeconstruct(DeconstructionInfo info)
+      => ExtensionMembers.IsExtension(info.Method) || info.Nested.Any(UsesExtensionDeconstruct);
+
+    /// <summary>
+    /// Whether a collection expression of this type is filled by an extension Add. The
+    /// semantic model doesn't expose the method, but without a builder or an Add of its own
+    /// there is no other way to fill a class or struct.
+    /// </summary>
+    private static bool AddsThroughExtension(ITypeSymbol type)
+    {
+      if (type is not INamedTypeSymbol { TypeKind: TypeKind.Class or TypeKind.Struct } named
+          || named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
+          || named.IsRefLikeType // Span<T> and ReadOnlySpan<T> are filled directly
+          || named.GetAttributes().Any(a => a.AttributeClass is { Name: "CollectionBuilderAttribute" }))
+      {
+        return false;
+      }
+
+      for (var current = named; current != null; current = current.BaseType)
+      {
+        if (current.GetMembers("Add").Any(m => m is IMethodSymbol { IsStatic: false }))
+        {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    /// <summary>Whether the expression is a variable being written: assigned, incremented or passed by reference.</summary>
     private static bool IsWriteTarget(ExpressionSyntax expression)
     {
       return expression.Parent switch
@@ -469,6 +621,7 @@ namespace Assertive.Generators
         AssignmentExpressionSyntax assignment => assignment.Left == expression,
         PrefixUnaryExpressionSyntax prefix => prefix.Kind() is SyntaxKind.PreIncrementExpression or SyntaxKind.PreDecrementExpression,
         PostfixUnaryExpressionSyntax postfix => postfix.Kind() is SyntaxKind.PostIncrementExpression or SyntaxKind.PostDecrementExpression,
+        ArgumentSyntax argument => argument.RefKindKeyword.Kind() is SyntaxKind.RefKeyword or SyntaxKind.OutKeyword,
         _ => false,
       };
     }
@@ -481,12 +634,17 @@ namespace Assertive.Generators
     {
       var symbol = _model.GetSymbolInfo(name, _ct).Symbol;
 
-      if (!ExtensionMembers.IsBlockMember(symbol))
+      if (symbol == null || !IsAccessibleMember(symbol))
       {
-        return $"{receiver}.{name.Identifier.ValueText}";
+        return null;
       }
 
-      return CanCallStaticForm(symbol!) && ExtensionMembers.StaticForm(symbol!) is { } getter
+      if (!ExtensionMembers.IsBlockMember(symbol))
+      {
+        return $"{receiver}.{name.Identifier.Text}";
+      }
+
+      return CanCallStaticForm(symbol) && ExtensionMembers.StaticForm(symbol) is { } getter
         ? $"{getter.ContainingType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)}.{getter.Name}({receiver})"
         : null;
     }
@@ -639,9 +797,15 @@ namespace Assertive.Generators
 
         var symbol = _model.GetSymbolInfo(original, _ct).Symbol;
 
+        if (IsVarKeyword(original, symbol))
+        {
+          return visited;
+        }
+
         if (symbol is INamespaceOrTypeSymbol namespaceOrType)
         {
-          return SyntaxFactory.ParseName(namespaceOrType.ToDisplayString(QualifiedFormatFor(original)))
+          // Not ParseName: an alias can stand for a predefined type (`int`) or an array.
+          return SyntaxFactory.ParseTypeName(namespaceOrType.ToDisplayString(QualifiedFormatFor(original)))
             .WithTriviaFrom(original);
         }
 
@@ -798,8 +962,22 @@ namespace Assertive.Generators
     {
       expression = CallSiteAnalyzer.StripParens(expression);
 
+      if (_model.GetTypeInfo(expression, _ct).Type is { } expressionType && !IsBoxable(expressionType))
+      {
+        return null;
+      }
+
       switch (expression)
       {
+        // The `field` keyword inside a property accessor.
+        case FieldExpressionSyntax fieldKeyword:
+          return _model.GetSymbolInfo(fieldKeyword, _ct).Symbol switch
+          {
+            IFieldSymbol { IsStatic: true } backingField => StaticMember(backingField.ContainingType, backingField.MetadataName),
+            IFieldSymbol backingField => $"{Runtime}.GetMemberValue({CapturedThis}, {Quote(backingField.MetadataName)})",
+            _ => null,
+          };
+
         case LiteralExpressionSyntax literal:
           return $"(object)({literal})";
 

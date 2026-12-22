@@ -21,12 +21,12 @@ namespace Assertive.Generators
         // `x is object` is a null check (NullPattern); negated means "expected null".
         ctx.Call.Kind = InterceptionKind.Null;
         ctx.Call.Negated = outerNegated;
-        return CallSiteAnalyzer.SetLeft(ctx.Call, ctx.Compiler, binary.Left, ctx.Bindings, ctx.Display);
+        return CallSiteAnalyzer.SetPatternLeft(ctx, binary.Left);
       }
 
       ctx.Call.Kind = InterceptionKind.Is;
       ctx.Call.TypeAccessor = ctx.Compiler.TypeAccessor(checkedType);
-      return ctx.Call.TypeAccessor != null && CallSiteAnalyzer.SetLeft(ctx.Call, ctx.Compiler, binary.Left, ctx.Bindings, ctx.Display);
+      return ctx.Call.TypeAccessor != null && CallSiteAnalyzer.SetPatternLeft(ctx, binary.Left);
     }
   }
 }

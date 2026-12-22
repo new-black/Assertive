@@ -1,11 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <!-- The tests declare C# 15 members: unions need runtime types from .NET 11. -->
+    <TargetFramework>net11.0</TargetFramework>
     <IsPackable>false</IsPackable>
     <Nullable>enable</Nullable>
-    <!-- ExtensionMemberTests declares C# 14 extension blocks. -->
-    <LangVersion>14</LangVersion>
     <!-- What buildTransitive/Assertive.props does for package consumers; needed explicitly
          here because we reference the generator as a project, not via the package. -->
     <InterceptorsNamespaces>$(InterceptorsNamespaces);Assertive.Generated</InterceptorsNamespaces>

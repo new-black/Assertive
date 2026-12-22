@@ -250,7 +250,13 @@ repo.ProcessOrders(Contains(order1)).Returns(true);
 repo.ProcessOrders(IsEmpty<Order>()).Returns(true);
 ```
 
-`default` is a convenient shorthand that is treated specially which tells the generator "match any value here". It is equivalent to `Any<T>()` but does not require an explicit type. Named arguments at matcher call sites are not supported (the compiler reports `MOCK004`). Matchers also work with optional parameters (an omitted optional matches its declared default) and with `params` arrays, where elements are matched individually: `Enumerable(Any<int>(v => v > 0), 2)`.
+`default` is a convenient shorthand that is treated specially which tells the generator "match any value here". It is equivalent to `Any<T>()` but does not require an explicit type. Named arguments at matcher call sites are not supported (the compiler reports `MOCK004`). Matchers also work with optional parameters (an omitted optional matches its declared default) and with `params` arrays and collections, where elements are matched individually: `Enumerable(Any<int>(v => v > 0), 2)`.
+
+A predicate can take a more specific type than the parameter has, such as a derived type or one case of a union. Arguments of any other type then don't match:
+
+```csharp
+clinic.Treat(Any<Cat>(cat => cat.Name == "Tom")).Returns(true); // Treat(IPet pet), or Treat(Pet pet) with union Pet(Cat, Dog)
+```
 
 ## Verifying calls
 
@@ -451,7 +457,7 @@ Assert(() => ReferenceEquals(repo, sameRepo));
 
 ### Building the system under test
 
-`Build<T>` constructs a class using its richest accessible constructor. Provided arguments are matched to constructor parameters by type, not by position; unmatched parameters are auto-mocked. Up to 8 arguments can be provided. Matching is by exact type — implicit conversions are not applied — but `null` and `default` are passed through to the first matching reference-type or nullable parameter.
+`Build<T>` constructs a class using its richest accessible constructor. Provided arguments are matched to constructor parameters by type, not by position; unmatched parameters are auto-mocked. Up to 8 arguments can be provided. Matching is by exact type — implicit conversions are not applied, except that a value of a union's case type is accepted for a parameter of that union — but `null` and `default` are passed through to the first matching reference-type or nullable parameter.
 
 ```csharp
 // All dependencies auto-mocked
@@ -527,8 +533,11 @@ The generated mock members are fully static and reflection-free. Two runtime hel
 ## Limitations
 
 - **Generic methods** cannot be arranged. Interface mocks throw `NotSupportedException` when an unarranged generic method is called; on class mocks, abstract generic methods are emitted as throwing stubs so the type still compiles, while non-abstract generic methods are not overridden at all and run the real base implementation.
-- **`ref` / `out` / `in` parameters** are supported for recording, arrangement (`ReturnsWithOuts` / `SetsOuts`) and verification, but argument matchers cannot be used on them (the compiler reports `MOCK003`).
+- **Members with a ref struct** (such as `Span<T>` or `ReadOnlySpan<T>`), **a pointer or a `ref` return** in their signature cannot be arranged or verified (arranging a method like that reports `MOCK003`). They don't get in the way of the type's other members, so `A<Stream>()` works. When called, they run the default interface implementation or the base class's implementation if there is one, and otherwise throw `NotSupportedException`. Implementing a member with a pointer requires `<AllowUnsafeBlocks>true</AllowUnsafeBlocks>` in the test project.
+- **`ref` / `out` / `in` / `ref readonly` parameters** are supported for recording, arrangement (`ReturnsWithOuts` / `SetsOuts`) and verification, but argument matchers cannot be used in calls to methods that have them (the compiler reports `MOCK003`).
+- **Indexers** can only be arranged and verified with exact arguments: using a matcher in one is a compile error (`MOCK006`).
+- **Extension members** run their real code, so arranging one arranges the mock member that it calls. That works if both return the same type (`mock.GetSecond()` for `mock.Get(2)`). If the mock member can't return the arranged result, or the extension doesn't call the mock, an `InvalidOperationException` is thrown. Argument matchers cannot be passed to an extension method (`MOCK003`).
 - **Non-virtual class members** cannot be arranged: arranging one is a compile error (`MOCK002`). This applies to `A<T>(m => m.NonVirtual(...).Returns(...))` and the standalone `m.NonVirtual(...).Returns(...)` form.
 - **Explicit interface implementations** on a mocked class cannot be intercepted and run the real implementation; the compiler reports `MOCK005` at the `A<T>()` call site.
-- **Unmockable types** are rejected at compile time with `MOCK001`: sealed and static classes, records, classes with no accessible constructor, and interfaces with `static abstract` members.
-- **`Wrap<T>`** only supports non-generic interface types. Generic interface methods are implemented as throwing stubs (they compile but throw `NotSupportedException` when called).
+- **Unmockable types** are rejected at compile time with `MOCK001`: sealed and static classes, records, classes with no accessible constructor, interfaces with `static abstract` members, `closed` classes from another assembly, and types with an abstract member that the test project can't implement: one with a pointer when unsafe code is not allowed, or an instance operator (`void operator +=(int x)`) when `LangVersion` is below 14.
+- **`Wrap<T>`** only supports non-generic interface types. Generic interface methods are implemented as throwing stubs (they compile but throw `NotSupportedException` when called). Members with a ref struct, a pointer or a `ref` return are passed on to the real object, but not recorded.

@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using Xunit;
+using static Assertive.Test.Generators.FailureReports;
 
 namespace Assertive.Test.Generators.ExtensionMembers
 {
@@ -21,25 +21,6 @@ namespace Assertive.Test.Generators.ExtensionMembers
     private class Hidden
     {
       public int Value = 3;
-    }
-
-    private static string StripAnsi(string input) => Regex.Replace(input, @"\x1B\[[0-9;]*[A-Za-z]", "");
-
-    private static void AssertFails(Action assertion, string expected, string actual)
-    {
-      var exception = Assert.ThrowsAny<Exception>(assertion);
-
-      Assert.Equal(expected, StripAnsi(string.Join("\n", (string[])exception.Data["Assertive.Expected"]!)));
-      Assert.Equal(actual, StripAnsi(string.Join("\n", (string[])exception.Data["Assertive.Actual"]!)));
-    }
-
-    /// <summary>Intercepted (the source text is known), but without decomposed operands.</summary>
-    private static void AssertFailsDegraded(Action assertion, string source)
-    {
-      var exception = Assert.ThrowsAny<Exception>(assertion);
-
-      Assert.Contains(source, StripAnsi(exception.Message));
-      Assert.DoesNotContain("not intercepted", exception.Message);
     }
 
     [Fact]
@@ -157,6 +138,31 @@ namespace Assertive.Test.Generators.ExtensionMembers
       AssertFailsDegraded(() => AssertiveAssert.That(() => x.Increment() == 99), "x.Increment() == 99");
       Assert.Equal(3, x); // evaluated once: reporting must not mutate the receiver again
     }
+
+    [Fact]
+    public void Extensions_the_language_calls_implicitly_degrade()
+    {
+      var x = 1;
+      var pair = new Pair();
+
+      AssertFailsDegraded(() => AssertiveAssert.That(() => new Bag { 1, 2 }.Sum == 6), "new Bag { 1, 2 }.Sum == 6");
+      AssertFailsDegraded(() => AssertiveAssert.That(() => Bag.SumOf([1, 2]) == 6), "Bag.SumOf([1, 2]) == 6");
+      AssertFailsDegraded(() => AssertiveAssert.That(() => x == 1 && pair is (1, 2)), "pair is (1, 2)");
+      AssertFailsDegraded(() => AssertiveAssert.That(() => Call(() => { var (a, b) = pair; return a + b; }) == 6), "Call(");
+      AssertFailsDegraded(() => AssertiveAssert.That(() => Call(() => { foreach (var i in pair) { return i; } return 0; }) == 6), "Call(");
+    }
+
+    internal static int Call(Func<int> function) => function();
+
+    [Fact]
+    public void Indexers_degrade()
+    {
+      var number = new Number(1);
+
+      AssertFailsDegraded(() => AssertiveAssert.That(() => number[1] == 6), "number[1] == 6");
+      AssertFailsDegraded(() => AssertiveAssert.That(() => number?[1] == 6), "number?[1] == 6");
+      AssertFailsDegraded(() => AssertiveAssert.That(() => new Number(1) { [1] = 2 }.Value == 6), "new Number(1) { [1] = 2 }.Value == 6");
+    }
   }
 }
 
@@ -167,8 +173,22 @@ namespace Assertive.Test.Generators.ExtensionMembers.Declarations
     public int Value => value;
   }
 
+  public class Pair;
+
+  public class Bag : IEnumerable<int>
+  {
+    public int Sum;
+    public static int SumOf(Bag bag) => bag.Sum;
+    public IEnumerator<int> GetEnumerator() => Enumerable.Empty<int>().GetEnumerator();
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+  }
+
   public static class Extensions
   {
+    public static void Add(this Bag bag, int item) => bag.Sum += item;
+    public static void Deconstruct(this Pair pair, out int first, out int second) => (first, second) = (1, 3);
+    public static IEnumerator<int> GetEnumerator(this Pair pair) => new List<int> { 1 }.GetEnumerator();
+
     public static bool ClassicHas(this List<int> list, int item) => list.Contains(item);
 
     extension(int value)
@@ -215,6 +235,7 @@ namespace Assertive.Test.Generators.ExtensionMembers.Declarations
       public int Next => number.Value + 1;
       public Number Self => number;
       public static Number operator +(Number left, Number right) => new(left.Value + right.Value);
+      public int this[int index] { get => index; set { } }
     }
   }
 }

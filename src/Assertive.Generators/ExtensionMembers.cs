@@ -27,6 +27,10 @@ namespace Assertive.Generators
     /// <summary>Whether the symbol is declared in an extension block (instance or static).</summary>
     public static bool IsBlockMember(ISymbol? symbol) => IsBlock(symbol?.ContainingType);
 
+    /// <summary>Whether the method is an extension method, however it is represented.</summary>
+    public static bool IsExtension(IMethodSymbol? method)
+      => method != null && (method.IsExtensionMethod || method.ReducedFrom != null || IsBlockMember(method));
+
     /// <summary>Whether the method is an extension called on a receiver, in either syntax.</summary>
     public static bool IsReceiverCall(IMethodSymbol method)
       => method.ReducedFrom != null || (!method.IsStatic && IsBlockMember(method));

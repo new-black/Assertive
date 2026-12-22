@@ -463,6 +463,21 @@ namespace Assertive.Generators
       return call.LeftSource != null;
     }
 
+    /// <summary>
+    /// SetLeft for the subject of a pattern: the operand reports what the pattern is
+    /// applied to, which for a union is the case value it holds.
+    /// </summary>
+    internal static bool SetPatternLeft(ClassificationContext ctx, ExpressionSyntax subject)
+    {
+      if (!SetLeft(ctx.Call, ctx.Compiler, subject, ctx.Bindings, ctx.Display))
+      {
+        return false;
+      }
+
+      ctx.Call.LeftSource = UnionTypes.CaseValue(ctx.Call.LeftSource, ctx.Model.GetTypeInfo(subject, ctx.Ct).Type, ctx.Model.Compilation);
+      return true;
+    }
+
     internal static bool SetRight(InterceptedCall call, OperandCompiler compiler, ExpressionSyntax operand, ExpressionSyntax stripped,
       IReadOnlyDictionary<string, LambdaBinding>? bindings = null, System.Func<ExpressionSyntax, string>? display = null)
     {

@@ -246,7 +246,7 @@ namespace Assertive.Mocking
     public static void Returns<TResult>(this TResult call, TResult value)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => value);
+      MockBase.AttachResultToLastArrangedCall(_ => value, typeof(TResult));
     }
 
     /// <summary>
@@ -257,14 +257,14 @@ namespace Assertive.Mocking
     public static void Returns<T>(this System.Threading.Tasks.Task<T> call, T value)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => System.Threading.Tasks.Task.FromResult(value));
+      MockBase.AttachResultToLastArrangedCall(_ => System.Threading.Tasks.Task.FromResult(value), typeof(System.Threading.Tasks.Task<T>));
     }
 
     /// <summary>Configures a <c>ValueTask&lt;T&gt;</c>-returning call to complete with <paramref name="value"/>.</summary>
     public static void Returns<T>(this System.Threading.Tasks.ValueTask<T> call, T value)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => new System.Threading.Tasks.ValueTask<T>(value));
+      MockBase.AttachResultToLastArrangedCall(_ => new System.Threading.Tasks.ValueTask<T>(value), typeof(System.Threading.Tasks.ValueTask<T>));
     }
 
     /// <summary>Configures the preceding mock call to fault with <paramref name="exception"/> (sync throw, or faulted task for async).</summary>
@@ -278,7 +278,7 @@ namespace Assertive.Mocking
     public static void Does<TResult>(this TResult call, System.Func<object?[], TResult> callback)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(args => callback(args));
+      MockBase.AttachResultToLastArrangedCall(args => callback(args), typeof(TResult));
     }
 
     /// <summary>
@@ -290,7 +290,7 @@ namespace Assertive.Mocking
       _ = call;
       ArrangeGuards.RequireValues(values);
       var idx = 0;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => values[System.Math.Min(idx++, values.Length - 1)]);
+      MockBase.AttachResultToLastArrangedCall(_ => values[System.Math.Min(idx++, values.Length - 1)], typeof(TResult));
     }
 
     /// <summary>
@@ -302,14 +302,14 @@ namespace Assertive.Mocking
     {
       _ = call;
       var condition = when;
-      MockBase.AttachConditionalBehaviorToLastArrangedCall(_ => value, condition);
+      MockBase.AttachResultToLastArrangedCall(_ => value, typeof(TResult), condition);
     }
 
     /// <summary>Configures the preceding mock call to invoke <paramref name="factory"/> on each call and return its result.</summary>
     public static void Returns<TResult>(this TResult call, System.Func<TResult> factory)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => factory());
+      MockBase.AttachResultToLastArrangedCall(_ => factory(), typeof(TResult));
     }
 
     /// <summary>
@@ -320,7 +320,7 @@ namespace Assertive.Mocking
     public static void Returns<T1, TResult>(this TResult call, System.Func<T1, TResult> factory)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(args => factory((T1)args[0]!));
+      MockBase.AttachResultToLastArrangedCall(args => factory((T1)args[0]!), typeof(TResult));
     }
 
     /// <summary>
@@ -330,7 +330,7 @@ namespace Assertive.Mocking
     public static void Returns<T1, T2, TResult>(this TResult call, System.Func<T1, T2, TResult> factory)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(args => factory((T1)args[0]!, (T2)args[1]!));
+      MockBase.AttachResultToLastArrangedCall(args => factory((T1)args[0]!, (T2)args[1]!), typeof(TResult));
     }
 
     /// <summary>
@@ -340,7 +340,7 @@ namespace Assertive.Mocking
     public static void Returns<T1, T2, T3, TResult>(this TResult call, System.Func<T1, T2, T3, TResult> factory)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(args => factory((T1)args[0]!, (T2)args[1]!, (T3)args[2]!));
+      MockBase.AttachResultToLastArrangedCall(args => factory((T1)args[0]!, (T2)args[1]!, (T3)args[2]!), typeof(TResult));
     }
 
     /// <summary>
@@ -350,21 +350,21 @@ namespace Assertive.Mocking
     public static void Returns<T1, T2, T3, T4, TResult>(this TResult call, System.Func<T1, T2, T3, T4, TResult> factory)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(args => factory((T1)args[0]!, (T2)args[1]!, (T3)args[2]!, (T4)args[3]!));
+      MockBase.AttachResultToLastArrangedCall(args => factory((T1)args[0]!, (T2)args[1]!, (T3)args[2]!, (T4)args[3]!), typeof(TResult));
     }
 
     /// <summary>Configures a <c>Task&lt;T&gt;</c>-returning call to invoke <paramref name="factory"/> on each call.</summary>
     public static void Returns<T>(this System.Threading.Tasks.Task<T> call, System.Func<T> factory)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => System.Threading.Tasks.Task.FromResult(factory()));
+      MockBase.AttachResultToLastArrangedCall(_ => System.Threading.Tasks.Task.FromResult(factory()), typeof(System.Threading.Tasks.Task<T>));
     }
 
     /// <summary>Configures a <c>ValueTask&lt;T&gt;</c>-returning call to invoke <paramref name="factory"/> on each call.</summary>
     public static void Returns<T>(this System.Threading.Tasks.ValueTask<T> call, System.Func<T> factory)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => new System.Threading.Tasks.ValueTask<T>(factory()));
+      MockBase.AttachResultToLastArrangedCall(_ => new System.Threading.Tasks.ValueTask<T>(factory()), typeof(System.Threading.Tasks.ValueTask<T>));
     }
 
     /// <summary>
@@ -374,7 +374,7 @@ namespace Assertive.Mocking
     public static void ReturnsWithOuts<TResult>(this TResult call, TResult returnValue, params object?[] outValues)
     {
       _ = call;
-      MockBase.AttachBehaviorToLastArrangedCall(_ => new OutResult(returnValue, outValues));
+      MockBase.AttachResultToLastArrangedCall(_ => new OutResult(returnValue, outValues), typeof(TResult));
     }
     
     extension(int i)
